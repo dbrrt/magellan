@@ -1,3 +1,8 @@
 # Spec Kit feature specs (local only)
 /spec/
 /specs/
+
+# Zig
+.zig-cache/
+zig-out/
+zig-pkg/
