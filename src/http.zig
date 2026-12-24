@@ -211,6 +211,10 @@ pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request) !Respons
     const has_body = request.method.responseHasBody() and
         status != .no_content and status != .not_modified;
 
+    // Content-Length counts compressed bytes, and chunked bodies ignore it.
+    const expected = if (response.head.transfer_encoding == .none and
+        response.head.content_encoding == .identity) response.head.content_length else null;
+
     var out: Io.Writer.Allocating = .init(arena);
     var truncated = false;
     if (has_body) {
@@ -236,6 +240,10 @@ pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request) !Respons
             };
         }
         truncated = out.written().len > max_body;
+
+        // The reader treats an early close as the end of the body.
+        if (!truncated and expected != null and out.written().len < expected.?)
+            return error.ResponseIncomplete;
     }
 
     return .{
@@ -266,6 +274,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.CertificateBundleLoadFailure => "Could not load the system certificates.",
         error.HttpHeadersInvalid => "The server did not answer with valid HTTP/1.1.",
         error.HttpContentEncodingUnsupported => "The response uses an unsupported compression.",
+        error.ResponseIncomplete, error.HttpChunkTruncated => "The connection closed before the whole response arrived.",
         error.OutOfMemory => "Out of memory.",
         else => @errorName(err),
     };
@@ -516,4 +525,101 @@ test "destroying a job cancels a server that never answers" {
     try testing.io.sleep(.fromMilliseconds(50), .awake);
     try testing.expect(!job.isDone());
     job.destroy();
+}
+
+test "a gzip body is unpacked" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var server: TestServer = undefined;
+    try server.start("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 32\r\n\r\n" ++
+        "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\xab\x56\xaa\xca\x2c\x50" ++
+        "\xb2\x2a\x29\x2a\x4d\xad\x05\x00\x03\x7c\xa5\x19\x0c\x00\x00\x00");
+    defer server.stop();
+    const r = try exchange(&arena, &server, .{ .url = "" });
+    try testing.expectEqualStrings("{\"zip\":true}", r.body);
+}
+
+test "broken responses are errors, not crashes" {
+    const replies = [_][]const u8{
+        "not http at all\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 4\r\n\r\nnope",
+        "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 1\r\n\r\nx",
+        "HTTP/1.1 200",
+    };
+    for (replies) |reply| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var server: TestServer = undefined;
+        try server.start(reply);
+        defer server.stop();
+        if (exchange(&arena, &server, .{ .url = "" })) |r| {
+            std.debug.print("accepted {s} as {d}\n", .{ reply, r.status });
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expect(describe(err).len > 0);
+    }
+}
+
+test "204 has no body and repeated headers are all kept" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var server: TestServer = undefined;
+    try server.start("HTTP/1.1 204 No Content\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\n");
+    defer server.stop();
+    const r = try exchange(&arena, &server, .{ .method = .DELETE, .url = "" });
+    try testing.expectEqual(204, r.status);
+    try testing.expectEqual(0, r.body.len);
+    try testing.expectEqual(2, r.headers.len);
+    try testing.expectEqualStrings("b=2", r.headers[1].value);
+    try testing.expect(std.mem.startsWith(u8, server.request(), "DELETE /x "));
+}
+
+test "a header the user sets is sent once" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var server: TestServer = undefined;
+    try server.start("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    defer server.stop();
+    _ = try exchange(&arena, &server, .{
+        .method = .POST,
+        .url = "",
+        .headers = "User-Agent: mine\nHost: other.test\nContent-Type: text/plain",
+        .body = "{}",
+    });
+    const got = try std.ascii.allocLowerString(arena.allocator(), server.request());
+    inline for (.{ "user-agent: mine", "host: other.test", "content-type: text/plain" }) |line| {
+        const name = line[0..comptime std.mem.indexOfScalar(u8, line, ':').?];
+        try testing.expectEqual(1, std.mem.count(u8, got, "\r\n" ++ name ++ ":"));
+        try testing.expect(std.mem.indexOf(u8, got, "\r\n" ++ line ++ "\r\n") != null);
+    }
+}
+
+test "every method that takes a body can send an empty one" {
+    for ([_]Method{ .POST, .PUT, .PATCH }) |method| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var server: TestServer = undefined;
+        try server.start("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        defer server.stop();
+        const r = try exchange(&arena, &server, .{ .method = method, .url = "" });
+        try testing.expectEqual(200, r.status);
+        try testing.expect(std.mem.indexOf(u8, server.request(), "content-length: 0\r\n") != null);
+    }
+}
+
+fn prepareAndFree(gpa: Allocator) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = try prepare(arena.allocator(), .{
+        .method = .POST,
+        .url = "example.com/a b",
+        .headers = "A: 1\nB: 2",
+        .body = "{\"a\":[1]}",
+    });
+}
+
+test "prepare survives running out of memory" {
+    try testing.checkAllAllocationFailures(testing.allocator, prepareAndFree, .{});
 }

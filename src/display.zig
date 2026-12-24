@@ -91,7 +91,9 @@ pub fn prettyJson(arena: Allocator, text: []const u8) ![]const u8 {
 fn newline(arena: Allocator, out: *std.ArrayList(u8), depth: usize) !void {
     try out.append(arena, '\n');
     // Deep nesting would otherwise grow the output quadratically.
-    try out.appendNTimes(arena, ' ', @min(depth, 40) * 2);
+    // `@min` narrows to a type too small to double, hence the annotation.
+    const levels: usize = @min(depth, 40);
+    try out.appendNTimes(arena, ' ', levels * 2);
 }
 
 pub fn body(arena: Allocator, response: http.Response) ![]const u8 {
@@ -230,4 +232,65 @@ test "viewer wraps and clamps scrolling" {
     try testing.expectEqual(2, v.top);
     try v.layout(testing.allocator, 4, 10);
     try testing.expectEqual(0, v.top);
+}
+
+fn sample(bytes: []const u8, truncated: bool) http.Response {
+    return .{
+        .status = 200,
+        .reason = "OK",
+        .headers = &.{ .{ .name = "A", .value = "1" }, .{ .name = "B", .value = "\x07" } },
+        .body = bytes,
+        .truncated = truncated,
+        .elapsed_ms = 1,
+    };
+}
+
+test "body and headers become display text" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("(empty body)", try body(a, sample("", false)));
+    try testing.expectEqualStrings("[\n  1\n]", try body(a, sample("[1]", false)));
+    try testing.expectEqualStrings("[1\n\n[cut off after 8 MiB]", try body(a, sample("[1", true)));
+    try testing.expectEqualStrings("A: 1\nB: \u{fffd}", try headers(a, sample("", false)));
+}
+
+test "prettyJson handles bare values, nesting and existing whitespace" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "1", "null", "\"a \\\\\"", "[]", "{}" }) |text|
+        try testing.expectEqualStrings(text, try prettyJson(a, text));
+    try testing.expectEqualStrings("[\n  [\n    1\n  ]\n]", try prettyJson(a, " [ [\n1 ] ] "));
+    // Formatting its own output changes nothing.
+    const once = try prettyJson(a, "{\"a\":{\"b\":[true,{}]}}");
+    try testing.expectEqualStrings(once, try prettyJson(a, once));
+
+    // Indentation is capped, so deep nesting stays a sensible size.
+    const deep = "[" ** 2000 ++ "]" ** 2000;
+    try testing.expect((try prettyJson(a, deep)).len < 400_000);
+}
+
+test "viewer keeps wide glyphs whole and answers every scroll key" {
+    var v: Viewer = .{};
+    defer v.deinit(testing.allocator);
+    v.setText("日本語");
+    try v.layout(testing.allocator, 5, 9);
+    try testing.expectEqualStrings("日本", v.lines.items[0]);
+    try v.layout(testing.allocator, 1, 9);
+    try testing.expectEqual(3, v.lines.items.len);
+
+    v.setText("1\n2\n3\n4\n5\n6");
+    try v.layout(testing.allocator, 5, 2);
+    const steps = [_]struct { zui.Key.Code, usize }{
+        .{ .{ .char = 'j' }, 1 }, .{ .down, 2 },            .{ .page_up, 0 },
+        .{ .{ .char = 'G' }, 4 }, .{ .up, 3 },              .{ .{ .char = 'k' }, 2 },
+        .{ .{ .char = 'g' }, 0 }, .{ .end, 4 },             .{ .down, 4 },
+        .{ .home, 0 },            .{ .{ .char = 'k' }, 0 },
+    };
+    for (steps) |step| {
+        try testing.expect(v.handleKey(.{ .code = step[0] }));
+        try testing.expectEqual(step[1], v.top);
+    }
+    try testing.expect(!v.handleKey(.{ .code = .{ .char = 'z' } }));
 }

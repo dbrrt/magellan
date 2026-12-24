@@ -1014,3 +1014,151 @@ test "the delete modal names the request and sticks to it" {
     try testing.expectEqualStrings("one.test", app.entries.items[0].url);
     try testing.expectEqualStrings("three.test", app.entries.items[1].url);
 }
+
+test "several requests run at once and land on their own rows" {
+    var slow: http.TestServer = undefined;
+    try slow.start("");
+    defer slow.stop();
+    var fast: http.TestServer = undefined;
+    try fast.start("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+    defer fast.stop();
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    var a: [64]u8 = undefined;
+    var b: [64]u8 = undefined;
+    try addRequests(&app, &.{ slow.url(&a), fast.url(&b) });
+    try h.send("gsjs");
+    for (0..500) |_| {
+        _ = h.tick();
+        if (app.entries.items[1].status != .sending) break;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expectEqual(.sending, app.entries.items[0].status);
+    try testing.expectEqual(503, app.entries.items[1].response().?.status);
+    try h.expectVisible("Running:  1");
+
+    // The filter also matches the status.
+    try h.send("/503\r");
+    try h.expectVisible("requests(all)[1] </503>");
+    try testing.expectEqual(app.entries.items[1], app.current.?);
+
+    // Deleting a request that is still running cancels it.
+    _ = h.press(.escape);
+    try h.send("g\x04\t\r");
+    try testing.expectEqual(1, app.entries.items.len);
+    try h.expectVisible("Running:  0");
+}
+
+test "sending again from the response replaces it" {
+    var first: http.TestServer = undefined;
+    try first.start("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nold");
+    defer first.stop();
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    var url: [64]u8 = undefined;
+    try h.send("n");
+    try h.send(first.url(&url));
+    try h.send("\r");
+    try settle(&h);
+    try h.expectVisible("old");
+
+    var second: http.TestServer = undefined;
+    try second.start("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnew");
+    defer second.stop();
+    try h.send("e\x15");
+    try h.send(second.url(&url));
+    try h.send("\x12");
+    try h.expectNotVisible("old");
+    try settle(&h);
+    try h.expectVisible("new");
+    try testing.expectEqual(1, app.entries.items.len);
+}
+
+test "a failed connection explains itself" {
+    // Take a free port, then close it so nothing is listening.
+    var server: http.TestServer = undefined;
+    try server.start("");
+    var url_buffer: [64]u8 = undefined;
+    const url = server.url(&url_buffer);
+    server.stop();
+
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try h.send("n");
+    try h.send(url);
+    try h.send("\r");
+    try settle(&h);
+    try h.expectVisible("Connection refused.");
+    _ = h.press(.escape);
+    try h.expectVisible("Error");
+}
+
+test "the editor gives back what was typed" {
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try h.send("none.test/:/q\x1b[Z\r\x1b[B\x1b[B\r\t\tA: 1\rB: 2\t{\r}");
+    _ = h.press(.escape);
+    const entry = app.current.?;
+    try testing.expectEqual(.PUT, entry.method);
+    // `:`, `/` and `q` are text here, not commands.
+    try testing.expectEqualStrings("one.test/:/q", entry.url);
+    try testing.expectEqualStrings("A: 1\nB: 2", entry.headers);
+    try testing.expectEqualStrings("{\n}", entry.body);
+
+    try h.send("e");
+    try h.expectVisible("PUT");
+    try h.expectVisible("B: 2");
+    // Escape closes the method list before it leaves the editor.
+    try h.send("\x1b[Z\r");
+    _ = h.press(.escape);
+    try testing.expectEqual(.request, app.view_kind);
+    _ = h.press(.escape);
+    try testing.expectEqual(.requests, app.view_kind);
+}
+
+test "messages go away and prompts close" {
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try h.send(":zzz\r");
+    try h.expectVisible("No such command");
+    for (0..flash_ticks) |_| _ = h.tick();
+    try h.expectNotVisible("No such command");
+    try h.send(":a\x7f\x7f");
+    try testing.expectEqual(.closed, app.prompt_mode);
+    try h.send(":\r");
+    try h.expectNotVisible("No such command");
+}
+
+test "ctrl-c quits from every view" {
+    for ([_][]const u8{ "", "n", ":", "/x", "\x04", "e", ":resp\r" }) |keys| {
+        var app: App = .init(testing.allocator, testing.io);
+        defer app.deinit();
+        var h = try Harness.init(testing.allocator, &app, 80, 24);
+        defer h.deinit();
+        try addRequests(&app, &.{"one.test"});
+        try h.send(keys);
+        try h.expectStillRunning();
+        try h.send("\x03");
+        try h.expectQuit();
+    }
+}
+
+test "age picks the largest whole unit" {
+    var buf: [24]u8 = undefined;
+    const cases = [_]struct { i64, []const u8 }{
+        .{ -5, "0s" },     .{ 59, "59s" },  .{ 60, "1m" },
+        .{ 3599, "59m" },  .{ 3600, "1h" }, .{ 86_399, "23h" },
+        .{ 86_400, "1d" },
+    };
+    for (cases) |case| try testing.expectEqualStrings(case[1], age(&buf, case[0]));
+}

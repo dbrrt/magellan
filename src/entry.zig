@@ -134,3 +134,67 @@ pub const Entry = struct {
         };
     }
 };
+
+const testing = std.testing;
+
+fn createEditAndFree(gpa: Allocator) !void {
+    const entry = try Entry.create(gpa, .{ .url = "a", .headers = "b: c", .body = "d" });
+    defer entry.destroy(gpa);
+    entry.set(gpa, .{ .method = .PUT, .url = "new", .headers = "x: y", .body = "z" }) catch |err| {
+        // A failed edit leaves the old request whole.
+        try testing.expectEqualStrings("a", entry.url);
+        try testing.expectEqualStrings("b: c", entry.headers);
+        try testing.expectEqualStrings("d", entry.body);
+        return err;
+    };
+    try testing.expectEqual(.PUT, entry.method);
+}
+
+test "create and set survive running out of memory" {
+    try testing.checkAllAllocationFailures(testing.allocator, createEditAndFree, .{});
+}
+
+test "a request can be set from its own draft" {
+    const entry = try Entry.create(testing.allocator, .{ .url = "one.test", .body = "b" });
+    defer entry.destroy(testing.allocator);
+    try entry.set(testing.allocator, entry.draft());
+    try testing.expectEqualStrings("one.test", entry.url);
+    try testing.expectEqualStrings("b", entry.body);
+}
+
+test "status follows the request through failure, cancel and success" {
+    const io = testing.io;
+    var buf: [16]u8 = undefined;
+    const entry = try Entry.create(testing.allocator, .{ .url = "" });
+    defer entry.destroy(testing.allocator);
+    try testing.expect(entry.isBlank());
+    try testing.expectEqualStrings("-", entry.statusText(&buf));
+
+    try testing.expectError(error.MissingUrl, entry.send(testing.allocator, io));
+    try testing.expectEqualStrings("Error", entry.statusText(&buf));
+    try testing.expect(!entry.isBlank());
+
+    var server: http.TestServer = undefined;
+    var url: [64]u8 = undefined;
+    {
+        try server.start("");
+        defer server.stop();
+        try entry.set(testing.allocator, .{ .url = server.url(&url) });
+        try entry.send(testing.allocator, io);
+        try testing.expectEqualStrings("Sending", entry.statusText(&buf));
+        entry.cancel();
+        try testing.expectEqualStrings("Cancelled", entry.statusText(&buf));
+        try testing.expect(!entry.collect());
+    }
+    try server.start("HTTP/1.1 418 Teapot\r\nContent-Length: 0\r\n\r\n");
+    defer server.stop();
+    try entry.set(testing.allocator, .{ .url = server.url(&url) });
+    try entry.send(testing.allocator, io);
+    for (0..500) |_| {
+        if (entry.collect()) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try testing.expectEqualStrings("418", entry.statusText(&buf));
+    try testing.expectEqualStrings("Teapot", entry.reason);
+    try testing.expectEqualStrings("(empty body)", entry.response_body);
+}
