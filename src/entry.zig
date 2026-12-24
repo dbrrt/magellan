@@ -3,6 +3,7 @@
 const std = @import("std");
 const http = @import("http.zig");
 const display = @import("display.zig");
+const Collection = @import("collection.zig").Collection;
 const Allocator = std.mem.Allocator;
 
 pub const Entry = struct {
@@ -11,6 +12,8 @@ pub const Entry = struct {
     url: []const u8 = "",
     headers: []const u8 = "",
     body: []const u8 = "",
+    /// Null for a request that is not saved anywhere.
+    collection: ?*Collection = null,
 
     status: Status = .new,
     /// Owns the response. Null before sending and after a failure.
@@ -64,7 +67,7 @@ pub const Entry = struct {
     }
 
     pub fn isBlank(self: *const Entry) bool {
-        return self.status == .new and self.url.len == 0 and self.headers.len == 0 and self.body.len == 0;
+        return self.url.len == 0 and self.headers.len == 0 and self.body.len == 0;
     }
 
     /// Drops the response, cancelling the request if it is running.
@@ -172,7 +175,6 @@ test "status follows the request through failure, cancel and success" {
 
     try testing.expectError(error.MissingUrl, entry.send(testing.allocator, io));
     try testing.expectEqualStrings("Error", entry.statusText(&buf));
-    try testing.expect(!entry.isBlank());
 
     var server: http.TestServer = undefined;
     var url: [64]u8 = undefined;

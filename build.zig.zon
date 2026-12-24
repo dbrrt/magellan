@@ -8,6 +8,10 @@
             .url = "git+https://github.com/dbrrt/zigtui.git#570f1967f8d5f1bcce47a4fb87bc8996a168ad35",
             .hash = "zui-0.0.0-ow_1MSvfBAC6ZJBux1M8_siZlmcMl9mDaBrOf1SazxXW",
         },
+        .ziglet = .{
+            .url = "git+https://github.com/dbrrt/ziglet#2466d68317e8b6537c349ecf2308775783e96a00",
+            .hash = "ziglet-0.1.0-Po1CW9eOBAA0FBwKTNNOqDMf-ubxEqcT4iE7q14aF9FW",
+        },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
 }

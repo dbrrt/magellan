@@ -20,6 +20,15 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
+
+    // The logo is drawn while building, so ziglet runs on the host and
+    // neither it nor its fonts end up in the binary.
+    const ziglet_dep = b.dependency("ziglet", .{ .target = b.graph.host });
+    const draw_logo = b.addRunArtifact(ziglet_dep.artifact("ziglet"));
+    draw_logo.addArgs(&.{ "-f", "small", "-w", "80", "Magellan" });
+    exe.root_module.addAnonymousImport("logo", .{
+        .root_source_file = draw_logo.captureStdOut(.{}),
+    });
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);

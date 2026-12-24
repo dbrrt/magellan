@@ -6,6 +6,8 @@ const zui = @import("zui");
 const http = @import("http.zig");
 const theme = @import("theme.zig");
 const Entry = @import("entry.zig").Entry;
+const collection = @import("collection.zig");
+const Collection = collection.Collection;
 const Viewer = @import("display.zig").Viewer;
 
 const Rect = zui.Rect;
@@ -19,22 +21,25 @@ const method_names = blk: {
     break :blk names;
 };
 
-const logo = [_][]const u8{
-    " __  __              _ _",
-    "|  \\/  |__ _ __ _ ___| | |__ _ _ _",
-    "| |\\/| / _` / _` / -_) | / _` | ' \\",
-    "|_|  |_\\__,_\\__, \\___|_|_\\__,_|_||_|",
-    "            |___/",
-};
+/// Drawn by ziglet at build time, see build.zig.
+const logo = @embedFile("logo");
 const logo_width = 37;
 const info_width = 32;
 const header_height = 6;
 
-const View = enum { requests, request, response };
+const View = enum { collections, requests, request, response };
 const Field = enum(usize) { method, url, headers, body };
-const PromptMode = enum { closed, command, filter };
+const PromptMode = enum {
+    closed,
+    command,
+    filter,
+    // These ask for a collection name.
+    create,
+    rename,
+    move,
+};
 
-const Command = enum { requests, new, edit, response, send, quit };
+const Command = enum { collections, requests, new, edit, response, send, quit };
 const command_names = std.meta.fieldNames(Command);
 
 /// Idle ticks a message stays up, at the default 100 ms per tick.
@@ -46,6 +51,16 @@ pub const App = struct {
 
     view_kind: View = .requests,
     entries: std.ArrayList(*Entry) = .empty,
+
+    /// Where collections are saved. Without it they cannot be created.
+    storage: ?collection.Storage = null,
+    /// Sorted by name.
+    collections: std.ArrayList(*Collection) = .empty,
+    /// The collection the table shows, or null for every request.
+    scope: ?*Collection = null,
+    /// Row in the collections view. Row 0 is `all`.
+    collection_cursor: usize = 0,
+
     /// Entries matching the filter. Always has room for every entry.
     visible: std.ArrayList(*Entry) = .empty,
     /// Index into `visible`.
@@ -69,13 +84,17 @@ pub const App = struct {
     prompt_mode: PromptMode = .closed,
     command: zui.TextInput,
     filter: zui.TextInput,
+    name: zui.TextInput,
     confirm: ?zui.Dialog = null,
 
     flash: []const u8 = "",
+    flash_buffer: [256]u8 = undefined,
     flash_is_error: bool = false,
     flash_left: u32 = 0,
     spinner: zui.Spinner = .{},
     quit: bool = false,
+    /// Set after warning that quitting would lose changes.
+    warned: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io) App {
         var app: App = .{
@@ -93,6 +112,7 @@ pub const App = struct {
             .body = .init(gpa),
             .command = .init(gpa),
             .filter = .init(gpa),
+            .name = .init(gpa),
         };
         app.url.placeholder = "https://api.example.com/users";
         app.headers.placeholder = "Accept: application/json";
@@ -106,6 +126,9 @@ pub const App = struct {
     pub fn deinit(self: *App) void {
         for (self.entries.items) |entry| entry.destroy(self.gpa);
         self.entries.deinit(self.gpa);
+        for (self.collections.items) |c| c.destroy(self.gpa);
+        self.collections.deinit(self.gpa);
+        if (self.storage) |*storage| storage.close();
         self.visible.deinit(self.gpa);
         self.viewer.deinit(self.gpa);
         self.url.deinit();
@@ -113,15 +136,48 @@ pub const App = struct {
         self.body.deinit();
         self.command.deinit();
         self.filter.deinit();
+        self.name.deinit();
         self.* = undefined;
     }
 
-    /// Adds a request and opens it in the editor.
-    pub fn open(self: *App, draft: http.Draft) !void {
+    /// Takes ownership of `storage` and reads every collection in it.
+    pub fn load(self: *App, storage: collection.Storage) !void {
+        self.storage = storage;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        for (try storage.list(arena.allocator())) |name| {
+            const c = try Collection.create(self.gpa, name);
+            const drafts = storage.load(arena.allocator(), c) catch {
+                c.destroy(self.gpa);
+                self.flashErrorFmt("Could not read {s}.json, so it was left alone.", .{name});
+                continue;
+            };
+            {
+                errdefer c.destroy(self.gpa);
+                try self.collections.append(self.gpa, c);
+            }
+            for (drafts) |draft| _ = try self.add(draft, c);
+        }
+        std.mem.sort(*Collection, self.collections.items, {}, Collection.lessThan);
+        self.refresh();
+    }
+
+    fn add(self: *App, draft: http.Draft, c: ?*Collection) !*Entry {
         try self.visible.ensureTotalCapacity(self.gpa, self.entries.items.len + 1);
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
         const entry = try Entry.create(self.gpa, draft);
+        entry.collection = c;
         self.entries.appendAssumeCapacity(entry);
+        return entry;
+    }
+
+    /// Adds a request to the shown collection and opens it in the editor.
+    pub fn open(self: *App, draft: http.Draft) !void {
+        try self.openIn(draft, self.scope);
+    }
+
+    fn openIn(self: *App, draft: http.Draft, c: ?*Collection) !void {
+        const entry = try self.add(draft, c);
         // A filter could hide the new row.
         self.filter.clear();
         self.current = entry;
@@ -136,8 +192,13 @@ pub const App = struct {
         }
         switch (event) {
             .key => |key| {
-                if (key.matches('c', .{ .ctrl = true })) return .quit;
-                self.handleKey(key) catch |err| self.flashError(http.describe(err));
+                if (key.matches('c', .{ .ctrl = true })) {
+                    self.askQuit();
+                } else {
+                    // `:quit` asks again too, so only its Enter keeps the warning.
+                    if (self.prompt_mode != .command and !key.matches(':', .{})) self.warned = false;
+                    self.handleKey(key) catch |err| self.flashError(collection.describe(err));
+                }
             },
             .tick => {
                 self.spinner.tick();
@@ -156,6 +217,7 @@ pub const App = struct {
         if (self.confirm != null) return self.confirmKey(key);
         if (self.prompt_mode != .closed) return self.promptKey(key);
         switch (self.view_kind) {
+            .collections => try self.collectionsKey(key),
             .requests => try self.requestsKey(key),
             .request => try self.editorKey(key),
             .response => try self.responseKey(key),
@@ -163,15 +225,9 @@ pub const App = struct {
     }
 
     fn requestsKey(self: *App, key: zui.Key) !void {
-        const last = self.visible.items.len -| 1;
+        if (self.step(key, self.cursor, self.visible.items.len)) |to| return self.moveTo(to);
         switch (key.code) {
-            .up => self.moveTo(self.cursor -| 1),
-            .down => self.moveTo(self.cursor + 1),
-            .page_up => self.moveTo(self.cursor -| self.page),
-            .page_down => self.moveTo(self.cursor + self.page),
-            .home => self.moveTo(0),
-            .end => self.moveTo(last),
-            .escape => self.filter.clear(),
+            .escape => if (self.filter.text().len > 0) self.filter.clear() else try self.showCollections(),
             .delete => self.askDelete(),
             .enter => {
                 const entry = self.current orelse return;
@@ -180,14 +236,11 @@ pub const App = struct {
             .char => |c| if (key.mods.ctrl) {
                 if (c == 'd') self.askDelete();
             } else switch (c) {
-                'k' => self.moveTo(self.cursor -| 1),
-                'j' => self.moveTo(self.cursor + 1),
-                'g' => self.moveTo(0),
-                'G' => self.moveTo(last),
                 'n' => try self.run(.new),
                 'e' => try self.run(.edit),
                 's' => try self.run(.send),
-                'd' => if (self.current) |entry| try self.open(entry.draft()),
+                'd' => if (self.current) |entry| try self.openIn(entry.draft(), entry.collection),
+                'm' => if (self.current != null) try self.askName(.move, ""),
                 'x' => self.cancel(),
                 '/' => self.prompt_mode = .filter,
                 ':' => self.openCommand(),
@@ -195,6 +248,175 @@ pub const App = struct {
             },
             else => {},
         }
+    }
+
+    /// Where a movement key takes a list cursor, or null for other keys.
+    fn step(self: *const App, key: zui.Key, from: usize, len: usize) ?usize {
+        const last = len -| 1;
+        const to = switch (key.code) {
+            .up => from -| 1,
+            .down => from + 1,
+            .page_up => from -| self.page,
+            .page_down => from + self.page,
+            .home => 0,
+            .end => last,
+            .char => |c| if (key.mods.ctrl or key.mods.alt) return null else switch (c) {
+                'k' => from -| 1,
+                'j' => from + 1,
+                'g' => 0,
+                'G' => last,
+                else => return null,
+            },
+            else => return null,
+        };
+        return @min(to, last);
+    }
+
+    fn collectionsKey(self: *App, key: zui.Key) !void {
+        if (self.step(key, self.collection_cursor, self.collections.items.len + 1)) |to| {
+            self.collection_cursor = to;
+        } else if (key.is(.enter)) {
+            self.scope = self.selectedCollection();
+            self.filter.clear();
+            self.view_kind = .requests;
+        } else if (key.matches('n', .{})) {
+            try self.askName(.create, "");
+        } else if (key.matches('r', .{})) {
+            if (self.selectedCollection()) |c| try self.askName(.rename, c.name);
+        } else if (key.matches('d', .{ .ctrl = true }) or key.is(.delete)) {
+            self.askDelete();
+        } else if (key.matches(':', .{})) {
+            self.openCommand();
+        }
+    }
+
+    /// The collection under the cursor, or null on the `all` row.
+    fn selectedCollection(self: *const App) ?*Collection {
+        if (self.collection_cursor == 0) return null;
+        return self.collections.items[self.collection_cursor - 1];
+    }
+
+    fn findCollection(self: *const App, name: []const u8) ?*Collection {
+        for (self.collections.items) |c| {
+            if (std.ascii.eqlIgnoreCase(c.name, name)) return c;
+        }
+        return null;
+    }
+
+    fn selectCollection(self: *App, c: ?*Collection) void {
+        self.collection_cursor = 0;
+        for (self.collections.items, 1..) |other, row| {
+            if (other == c) self.collection_cursor = row;
+        }
+    }
+
+    fn createCollection(self: *App, name: []const u8) !*Collection {
+        try collection.checkName(name);
+        if (self.findCollection(name) != null) return error.NameTaken;
+        const storage = self.storage orelse return error.NoStorage;
+        try self.collections.ensureUnusedCapacity(self.gpa, 1);
+        const c = try Collection.create(self.gpa, name);
+        errdefer c.destroy(self.gpa);
+        try storage.save(c, &.{});
+        self.collections.appendAssumeCapacity(c);
+        std.mem.sort(*Collection, self.collections.items, {}, Collection.lessThan);
+        return c;
+    }
+
+    fn renameCollection(self: *App, c: *Collection, name: []const u8) !void {
+        try collection.checkName(name);
+        if (self.findCollection(name)) |other| if (other != c) return error.NameTaken;
+        const storage = self.storage orelse return error.NoStorage;
+        const owned = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned);
+        try storage.rename(c, owned);
+        self.gpa.free(c.name);
+        c.name = owned;
+        std.mem.sort(*Collection, self.collections.items, {}, Collection.lessThan);
+        self.selectCollection(c);
+    }
+
+    fn deleteCollection(self: *App, c: *Collection) !void {
+        const storage = self.storage orelse return error.NoStorage;
+        try storage.delete(c);
+        // These may point at the requests about to go.
+        self.viewer.setText("");
+        self.visible.clearRetainingCapacity();
+        self.current = null;
+        self.cursor = 0;
+        var kept: usize = 0;
+        for (self.entries.items) |entry| {
+            if (entry.collection == c) {
+                entry.destroy(self.gpa);
+            } else {
+                self.entries.items[kept] = entry;
+                kept += 1;
+            }
+        }
+        self.entries.shrinkRetainingCapacity(kept);
+        const at = std.mem.indexOfScalar(*Collection, self.collections.items, c).?;
+        _ = self.collections.orderedRemove(at);
+        self.collection_cursor = @min(self.collection_cursor, self.collections.items.len);
+        if (self.scope == c) self.scope = null;
+        c.destroy(self.gpa);
+    }
+
+    fn moveEntry(self: *App, entry: *Entry, name: []const u8) !void {
+        const from = entry.collection;
+        const found = self.findCollection(name);
+        const to = found orelse try self.createCollection(name);
+        if (to == from) return;
+        // Written to its new home first, so a failure cannot lose it.
+        entry.collection = to;
+        self.save(to) catch |err| {
+            entry.collection = from;
+            return err;
+        };
+        self.flashInfoFmt("Moved to {s}{s}.", .{ if (found == null) "new collection " else "", to.name });
+        if (from) |c| try self.save(c);
+    }
+
+    fn save(self: *App, c: *Collection) !void {
+        errdefer c.unsaved = true;
+        const storage = self.storage orelse return error.NoStorage;
+        var drafts: std.ArrayList(http.Draft) = .empty;
+        defer drafts.deinit(self.gpa);
+        for (self.entries.items) |entry| {
+            if (entry.collection == c and !entry.isBlank()) try drafts.append(self.gpa, entry.draft());
+        }
+        try storage.save(c, drafts.items);
+    }
+
+    fn askName(self: *App, mode: PromptMode, initial: []const u8) !void {
+        try self.name.setText(initial);
+        self.prompt_mode = mode;
+    }
+
+    fn runName(self: *App, mode: PromptMode) !void {
+        const name = std.mem.trim(u8, self.name.text(), " ");
+        if (name.len == 0) return;
+        switch (mode) {
+            .create => self.selectCollection(try self.createCollection(name)),
+            .rename => if (self.selectedCollection()) |c| try self.renameCollection(c, name),
+            .move => if (self.current) |entry| try self.moveEntry(entry, name),
+            else => unreachable,
+        }
+    }
+
+    /// Quits, unless changes could not be saved. Asking again quits anyway.
+    fn askQuit(self: *App) void {
+        if (self.view_kind == .request) self.store() catch {};
+        var failed: ?anyerror = null;
+        for (self.collections.items) |c| {
+            if (c.unsaved) self.save(c) catch |err| {
+                failed = err;
+            };
+        }
+        if (failed != null and !self.warned) {
+            self.warned = true;
+            return self.flashErrorFmt("Not everything is saved. Quit again to lose it. {s}", .{collection.describe(failed.?)});
+        }
+        self.quit = true;
     }
 
     fn editorKey(self: *App, key: zui.Key) !void {
@@ -226,14 +448,18 @@ pub const App = struct {
     }
 
     fn promptKey(self: *App, key: zui.Key) !void {
-        const input = if (self.prompt_mode == .command) &self.command else &self.filter;
+        const input = self.promptInput();
         if (key.is(.escape)) {
             input.clear();
             self.prompt_mode = .closed;
         } else if (key.is(.enter)) {
             const mode = self.prompt_mode;
             self.prompt_mode = .closed;
-            if (mode == .command) try self.runTyped();
+            switch (mode) {
+                .command => try self.runTyped(),
+                .filter => {},
+                else => try self.runName(mode),
+            }
         } else if (key.is(.backspace) and input.text().len == 0) {
             self.prompt_mode = .closed;
         } else if (key.is(.tab) or (key.is(.right) and input.cursor == input.text().len)) {
@@ -243,8 +469,18 @@ pub const App = struct {
         }
     }
 
+    fn promptInput(self: *App) *zui.TextInput {
+        return switch (self.prompt_mode) {
+            .command => &self.command,
+            .filter, .closed => &self.filter,
+            .create, .rename, .move => &self.name,
+        };
+    }
+
     fn askDelete(self: *App) void {
-        if (self.current == null) return;
+        if (self.view_kind == .collections) {
+            if (self.selectedCollection() == null) return;
+        } else if (self.current == null) return;
         self.confirm = .{
             .title = " Delete ",
             .buttons = &.{ "Cancel", "Delete" },
@@ -258,28 +494,45 @@ pub const App = struct {
 
     fn viewConfirm(self: *const App, screen: Rect, buf: *zui.Buffer) void {
         var dialog = self.confirm orelse return;
-        const entry = self.current orelse return;
         const area = zui.centered(screen, 64, 9);
+        var message: [512]u8 = undefined;
+        dialog.wrap = false;
+        if (self.view_kind == .collections) {
+            const c = self.selectedCollection() orelse return;
+            const count = self.countIn(c);
+            dialog.message = std.fmt.bufPrint(&message, "Delete this collection and its {d} request{s}?\n\n{s}", .{
+                count, if (count == 1) "" else "s", c.name,
+            }) catch "Delete this collection?";
+            return dialog.render(area, buf);
+        }
+        const entry = self.current orelse return;
         // One line, so a long URL cannot push the question out of the box.
         const url = if (entry.url.len > 0) entry.url else "(no URL)";
         const room = area.width -| @as(u16, @intCast(2 + @tagName(entry.method).len + 1));
         const shown = zui.text.truncate(url, room);
-        var message: [512]u8 = undefined;
         dialog.message = std.fmt.bufPrint(&message, "Delete this request?\n\n{s} {s}", .{
             @tagName(entry.method), shown,
         }) catch "Delete this request?";
-        dialog.wrap = false;
         dialog.render(area, buf);
     }
 
-    fn confirmKey(self: *App, key: zui.Key) void {
+    fn countIn(self: *const App, c: ?*Collection) usize {
+        var n: usize = 0;
+        for (self.entries.items) |entry| n += @intFromBool(c == null or entry.collection == c);
+        return n;
+    }
+
+    fn confirmKey(self: *App, key: zui.Key) !void {
         const dialog = &self.confirm.?;
         if (key.is(.escape)) {
             self.confirm = null;
         } else if (key.is(.enter)) {
             const accepted = dialog.selected == 1;
             self.confirm = null;
-            if (accepted) if (self.current) |entry| self.remove(entry);
+            if (!accepted) return;
+            if (self.view_kind == .collections) {
+                if (self.selectedCollection()) |c| try self.deleteCollection(c);
+            } else if (self.current) |entry| try self.remove(entry);
         } else if (key.is(.left) or (key.is(.tab) and key.mods.shift)) {
             dialog.selectPrevious();
         } else if (key.is(.right) or key.is(.tab)) {
@@ -293,8 +546,12 @@ pub const App = struct {
     }
 
     fn suggestion(self: *const App) ?[]const u8 {
-        if (self.prompt_mode != .command) return null;
-        return zui.Prompt.complete(self.command.text(), command_names);
+        if (self.prompt_mode == .command) return zui.Prompt.complete(self.command.text(), command_names);
+        if (self.prompt_mode != .move) return null;
+        for (self.collections.items) |c| {
+            if (zui.Prompt.complete(self.name.text(), &.{c.name})) |name| return name;
+        }
+        return null;
     }
 
     /// Runs what was typed. An unfinished name runs its suggestion.
@@ -303,15 +560,16 @@ pub const App = struct {
         if (typed.len == 0) return;
         const name = zui.Prompt.complete(typed, command_names) orelse typed;
         const command = std.meta.stringToEnum(Command, name) orelse
-            return self.flashError("No such command. Try requests, new, edit, response, send or quit.");
+            return self.flashError("No such command. Try collections, requests, new, edit, response, send or quit.");
         try self.run(command);
     }
 
     fn run(self: *App, command: Command) !void {
         switch (command) {
+            .collections => try self.showCollections(),
             .requests => try self.showRequests(),
             .new => try self.open(.{ .url = "" }),
-            .quit => self.quit = true,
+            .quit => self.askQuit(),
             .edit, .response, .send => {
                 const entry = self.current orelse return self.flashError("No request selected.");
                 switch (command) {
@@ -336,6 +594,7 @@ pub const App = struct {
         const needle = self.filter.text();
         var found = false;
         for (self.entries.items) |entry| {
+            if (self.scope != null and entry.collection != self.scope) continue;
             if (!matches(entry, needle)) continue;
             if (entry == self.current) {
                 self.cursor = self.visible.items.len;
@@ -352,13 +611,14 @@ pub const App = struct {
     fn matches(entry: *const Entry, needle: []const u8) bool {
         if (needle.len == 0) return true;
         var buf: [16]u8 = undefined;
-        for ([_][]const u8{ @tagName(entry.method), entry.url, entry.statusText(&buf) }) |text| {
+        const group = if (entry.collection) |c| c.name else "";
+        for ([_][]const u8{ @tagName(entry.method), entry.url, entry.statusText(&buf), group }) |text| {
             if (std.ascii.indexOfIgnoreCase(text, needle) != null) return true;
         }
         return false;
     }
 
-    fn remove(self: *App, entry: *Entry) void {
+    fn remove(self: *App, entry: *Entry) !void {
         const at = std.mem.indexOfScalar(*Entry, self.entries.items, entry) orelse return;
         _ = self.entries.orderedRemove(at);
         if (self.current == entry) {
@@ -372,7 +632,9 @@ pub const App = struct {
             else
                 null;
         }
+        const c = entry.collection;
         entry.destroy(self.gpa);
+        if (c) |changed| try self.save(changed);
     }
 
     fn edit(self: *App) !void {
@@ -395,6 +657,9 @@ pub const App = struct {
             .headers = self.headers.text(),
             .body = self.body.text(),
         });
+        // Editing goes on if the file cannot be written; quitting warns.
+        if (entry.collection) |c| self.save(c) catch |err|
+            self.flashErrorFmt("Not saved. {s}", .{collection.describe(err)});
     }
 
     fn sendEdited(self: *App) !void {
@@ -422,9 +687,15 @@ pub const App = struct {
     fn showRequests(self: *App) !void {
         if (self.view_kind == .request) {
             try self.store();
-            if (self.current) |entry| if (entry.isBlank()) self.remove(entry);
+            if (self.current) |entry| if (entry.isBlank()) try self.remove(entry);
         }
         self.view_kind = .requests;
+    }
+
+    fn showCollections(self: *App) !void {
+        try self.showRequests();
+        self.selectCollection(self.scope);
+        self.view_kind = .collections;
     }
 
     fn showView(self: *App, view_kind: View) void {
@@ -444,8 +715,17 @@ pub const App = struct {
         self.flash_left = flash_ticks;
     }
 
+    fn flashInfoFmt(self: *App, comptime fmt: []const u8, args: anytype) void {
+        self.flashInfo(std.fmt.bufPrint(&self.flash_buffer, fmt, args) catch &self.flash_buffer);
+    }
+
     fn flashError(self: *App, message: []const u8) void {
         self.flashInfo(message);
+        self.flash_is_error = true;
+    }
+
+    fn flashErrorFmt(self: *App, comptime fmt: []const u8, args: anytype) void {
+        self.flashInfoFmt(fmt, args);
         self.flash_is_error = true;
     }
 
@@ -484,15 +764,17 @@ pub const App = struct {
 
         const content = Rect.init(0, top, area.width, area.height - top - 2);
         switch (self.view_kind) {
+            .collections => self.viewCollections(content, buf),
             .requests => self.viewRequests(content, buf),
             .request => self.viewEditor(frame, content),
             .response => self.viewResponse(content, buf),
         }
 
         const path: []const []const u8 = switch (self.view_kind) {
-            .requests => &.{"requests"},
-            .request => &.{ "requests", "request" },
-            .response => &.{ "requests", "response" },
+            .collections => &.{"collections"},
+            .requests => &.{ "collections", "requests" },
+            .request => &.{ "collections", "requests", "request" },
+            .response => &.{ "collections", "requests", "response" },
         };
         (zui.Breadcrumbs{ .items = path, .style = theme.crumb, .active_style = theme.crumb_active })
             .render(.init(0, area.height - 2, area.width, 1), buf);
@@ -511,6 +793,14 @@ pub const App = struct {
 
     fn hints(self: *const App) []const zui.Hint {
         return switch (self.view_kind) {
+            .collections => &.{
+                .{ .key = "enter", .description = "Open" },
+                .{ .key = "n", .description = "New" },
+                .{ .key = "r", .description = "Rename" },
+                .{ .key = "ctrl-d", .description = "Delete" },
+                .{ .key = ":", .description = "Command" },
+                .{ .key = "ctrl-c", .description = "Quit" },
+            },
             .requests => &.{
                 .{ .key = "enter", .description = "View" },
                 .{ .key = "n", .description = "New" },
@@ -518,9 +808,11 @@ pub const App = struct {
                 .{ .key = "s", .description = "Send" },
                 .{ .key = "d", .description = "Duplicate" },
                 .{ .key = "x", .description = "Cancel" },
+                .{ .key = "m", .description = "Move" },
                 .{ .key = "ctrl-d", .description = "Delete" },
                 .{ .key = "/", .description = "Filter" },
                 .{ .key = ":", .description = "Command" },
+                .{ .key = "esc", .description = "Collections" },
                 .{ .key = "ctrl-c", .description = "Quit" },
             },
             .request => &.{
@@ -552,13 +844,13 @@ pub const App = struct {
         var status: []const u8 = "n/a";
         var time: []const u8 = "n/a";
         var size: []const u8 = "n/a";
-        if (self.current) |entry| {
+        if (self.view_kind != .collections) if (self.current) |entry| {
             status = entry.statusText(&bufs[0]);
             if (entry.response()) |r| {
                 time = std.fmt.bufPrint(&bufs[1], "{d}ms", .{r.elapsed_ms}) catch time;
                 size = std.fmt.bufPrint(&bufs[2], "{Bi:.1}", .{r.body.len}) catch size;
             }
-        }
+        };
         (zui.KeyValues{
             .entries = &.{
                 .{ .label = "Magellan", .value = "v" ++ version },
@@ -576,17 +868,25 @@ pub const App = struct {
         const right = if (has_logo) area.width - logo_width else area.width;
         (zui.KeyMenu{ .hints = self.hints(), .key_style = theme.menu_key, .description_style = theme.menu_text })
             .render(.init(info_width, 0, right - info_width, area.height), buf);
-        if (has_logo) for (logo, 0..) |line, y| {
-            _ = buf.setString(right, @intCast(y), line, logo_width, theme.logo);
-        };
+        if (has_logo) {
+            var lines = std.mem.splitScalar(u8, logo, '\n');
+            var y: u16 = 0;
+            while (lines.next()) |line| : (y += 1)
+                _ = buf.setString(right, y, line, logo_width, theme.logo);
+        }
     }
 
     fn viewPrompt(self: *App, frame: *zui.Frame, area: Rect) void {
-        const is_command = self.prompt_mode == .command;
-        const input = if (is_command) &self.command else &self.filter;
+        const input = self.promptInput();
         const prompt: zui.Prompt = .{
             .input = input,
-            .icon = if (is_command) "🧭> " else "🔎> ",
+            .icon = switch (self.prompt_mode) {
+                .command => "🧭> ",
+                .filter, .closed => "🔎> ",
+                .create => "New collection> ",
+                .rename => "Rename to> ",
+                .move => "Move to collection> ",
+            },
             .suggestion = self.suggestion(),
             .style = theme.prompt,
             .suggestion_style = theme.hint,
@@ -607,13 +907,60 @@ pub const App = struct {
         return block.innerArea(area);
     }
 
+    fn viewCollections(self: *App, area: Rect, buf: *zui.Buffer) void {
+        var count_buf: [24]u8 = undefined;
+        const inner = panel(&.{
+            .{ .text = " collections", .style = theme.title },
+            .{ .text = std.fmt.bufPrint(&count_buf, "[{d}] ", .{self.collections.items.len}) catch "", .style = theme.title_count },
+        }, area, buf);
+        if (inner.height < 2) return;
+
+        const max_rows = 256;
+        const height: usize = @min(inner.height - 1, max_rows);
+        self.page = height;
+        const len = self.collections.items.len + 1;
+        const offset = self.collection_cursor -| (height - 1);
+        var numbers: [max_rows][24]u8 = undefined;
+        var cells: [max_rows][3][]const u8 = undefined;
+        var rows: [max_rows][]const []const u8 = undefined;
+        var styles: [max_rows]zui.Style = undefined;
+        const shown = @min(height, len - offset);
+        for (0..shown) |i| {
+            const c = if (offset + i == 0) null else self.collections.items[offset + i - 1];
+            const unsaved = if (c) |it| it.unsaved else false;
+            cells[i] = .{
+                if (c) |it| it.name else "all",
+                std.fmt.bufPrint(&numbers[i], "{d}", .{self.countIn(c)}) catch "?",
+                if (c == null) "-" else if (unsaved) "Not saved" else "Saved",
+            };
+            rows[i] = &cells[i];
+            styles[i] = if (unsaved) theme.row_error else theme.row_ok;
+        }
+        const selected = self.collection_cursor - offset;
+        (zui.Table{
+            .header = &.{ "NAME", "REQUESTS", "STATE" },
+            .rows = rows[0..shown],
+            .row_styles = styles[0..shown],
+            .widths = &.{ .fill, .{ .length = 9 }, .{ .length = 10 } },
+            .selected = selected,
+            .header_style = theme.table_header,
+            .selected_style = theme.cursor(styles[selected]),
+        }).render(inner, buf);
+        if (self.collections.items.len == 0 and inner.height > 4)
+            (zui.Paragraph{
+                .content = "No collections yet. Press n to create one.",
+                .alignment = .center,
+                .style = theme.row_new,
+            }).render(.init(inner.x, inner.y + inner.height / 2, inner.width, 1), buf);
+    }
+
     fn viewRequests(self: *App, area: Rect, buf: *zui.Buffer) void {
         var count_buf: [24]u8 = undefined;
         const count = std.fmt.bufPrint(&count_buf, "[{d}] ", .{self.visible.items.len}) catch "";
         const filter = self.filter.text();
         const inner = panel(&.{
             .{ .text = " requests(", .style = theme.title },
-            .{ .text = "all", .style = theme.title_detail },
+            .{ .text = if (self.scope) |c| c.name else "all", .style = theme.title_detail },
             .{ .text = ")", .style = theme.title },
             .{ .text = count, .style = theme.title_count },
             .{ .text = if (filter.len > 0) "</" else "", .style = theme.title_filter },
@@ -623,7 +970,7 @@ pub const App = struct {
         if (inner.height < 2) return;
 
         if (self.visible.items.len == 0) {
-            const message = if (self.entries.items.len == 0)
+            const message = if (filter.len == 0)
                 "No requests yet. Press n to create one."
             else
                 "Nothing matches. Press Esc to clear the filter.";
@@ -641,17 +988,23 @@ pub const App = struct {
         self.offset = @min(self.offset, self.visible.items.len -| height);
 
         var text: [max_rows][4][24]u8 = undefined;
-        var cells: [max_rows][6][]const u8 = undefined;
+        var cells: [max_rows][7][]const u8 = undefined;
         var rows: [max_rows][]const []const u8 = undefined;
         var styles: [max_rows]zui.Style = undefined;
         const shown = self.visible.items[self.offset..@min(self.offset + height, self.visible.items.len)];
         // The URL tells rows apart, so narrow screens give it the space.
-        const columns: usize = if (inner.width >= 76) 6 else 3;
-        const header = [_][]const u8{ "METHOD", "URL", "STATUS", "TIME", "SIZE", "AGE" };
+        const wide = inner.width >= 76;
+        const last: usize = if (wide) 7 else 4;
+        const first: usize = if (inner.width >= 98 and self.scope == null and self.collections.items.len > 0) 0 else 1;
+        const header = [_][]const u8{ "COLLECTION", "METHOD", "URL", "STATUS", "TIME", "SIZE", "AGE" };
+        const widths = [_]zui.Constraint{
+            .{ .length = 14 }, .{ .length = 8 }, .fill, .{ .length = 9 }, .{ .length = 8 }, .{ .length = 9 }, .{ .length = 4 },
+        };
         const now: std.Io.Timestamp = .now(self.io, .awake);
         for (shown, 0..) |entry, i| {
             const response = entry.response();
             cells[i] = .{
+                if (entry.collection) |c| c.name else "-",
                 @tagName(entry.method),
                 if (entry.url.len > 0) entry.url else "(no URL)",
                 entry.statusText(&text[i][0]),
@@ -659,18 +1012,15 @@ pub const App = struct {
                 if (response) |r| std.fmt.bufPrint(&text[i][2], "{Bi:.1}", .{r.body.len}) catch "?" else "-",
                 if (entry.sent_at) |at| age(&text[i][3], @divTrunc(at.durationTo(now).toMilliseconds(), 1000)) else "-",
             };
-            rows[i] = cells[i][0..columns];
+            rows[i] = cells[i][first..last];
             styles[i] = rowStyle(entry);
         }
         const selected = self.cursor - self.offset;
         (zui.Table{
-            .header = header[0..columns],
+            .header = header[first..last],
             .rows = rows[0..shown.len],
             .row_styles = styles[0..shown.len],
-            .widths = &.{
-                .{ .length = 8 }, .fill,            .{ .length = 9 },
-                .{ .length = 8 }, .{ .length = 9 }, .{ .length = 4 },
-            },
+            .widths = widths[first..last],
             .selected = selected,
             .header_style = theme.table_header,
             .selected_style = theme.cursor(styles[selected]),
@@ -967,7 +1317,7 @@ test "every view draws at every size" {
     var h = try Harness.init(testing.allocator, &app, 80, 24);
     defer h.deinit();
     try addRequests(&app, &.{ "one.test", "two.test" });
-    for ([_][]const u8{ "", "/t", "\r\x04", "\r:", "resp\r", "e", "\x1b[Z\r" }) |keys| {
+    for ([_][]const u8{ ":coll\r", "\r", "/t", "\r\x04", "\r:", "resp\r", "e", "\x1b[Z\r" }) |keys| {
         try h.send(keys);
         var w: u16 = 1;
         while (w < 140) : (w += 9) {
@@ -1161,4 +1511,171 @@ test "age picks the largest whole unit" {
         .{ 86_400, "1d" },
     };
     for (cases) |case| try testing.expectEqualStrings(case[1], age(&buf, case[0]));
+}
+
+/// An app whose collections live in `tmp`, as after a restart.
+fn testApp(app: *App, tmp: std.testing.TmpDir) !void {
+    app.* = .init(testing.allocator, testing.io);
+    errdefer app.deinit();
+    try app.load(try collection.testStorage(tmp));
+}
+
+fn readFile(tmp: std.testing.TmpDir, name: []const u8, buf: []u8) ![]u8 {
+    return tmp.dir.readFile(testing.io, name, buf);
+}
+
+test "a collection and its requests survive a restart" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    {
+        var app: App = undefined;
+        try testApp(&app, tmp);
+        defer app.deinit();
+        var h = try Harness.init(testing.allocator, &app, 120, 30);
+        defer h.deinit();
+        _ = h.press(.escape);
+        try h.expectVisible("No collections yet");
+        try h.send("npayments\r");
+        try h.expectVisible("collections[1]");
+        try h.send("\r");
+        try h.expectVisible("requests(payments)[0]");
+        try h.send("npay.test/charge\tX: 1");
+        _ = h.press(.escape);
+        try h.expectVisible("requests(payments)[1]");
+        // A duplicate stays in the collection. Quitting saves an open edit.
+        try h.send("d/2\x03");
+        try h.expectQuit();
+    }
+    var app: App = undefined;
+    try testApp(&app, tmp);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try h.expectVisible("COLLECTION");
+    try h.expectVisible("requests(all)[2]");
+    try h.expectVisible("pay.test/charge/2");
+    try testing.expectEqualStrings("X: 1", app.entries.items[1].headers);
+}
+
+test "requests outside a collection are never written" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var app: App = undefined;
+    try testApp(&app, tmp);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try addRequests(&app, &.{"secret.test"});
+    try h.send("\x03");
+    var it = tmp.dir.iterate();
+    try testing.expectEqual(null, try it.next(testing.io));
+}
+
+test "move files a request and offers existing names" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var app: App = undefined;
+    try testApp(&app, tmp);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    var buf: [1024]u8 = undefined;
+    try addRequests(&app, &.{ "one.test", "two.test" });
+    try h.send("gmusers\r");
+    try h.expectVisible("Moved to new collection users.");
+    try h.send("Gmus\t\r");
+    try h.expectVisible("Moved to users.");
+    try testing.expectEqual(1, app.collections.items.len);
+    try testing.expect(std.mem.indexOf(u8, try readFile(tmp, "users.json", &buf), "two.test") != null);
+
+    // Moving on takes it out of the first file.
+    try h.send("morders\r");
+    try testing.expect(std.mem.indexOf(u8, try readFile(tmp, "orders.json", &buf), "two.test") != null);
+    try testing.expect(std.mem.indexOf(u8, try readFile(tmp, "users.json", &buf), "two.test") == null);
+
+    // So does deleting it. The filter finds a collection by name.
+    try h.send("/orders\r\x04\t\r");
+    try testing.expect(std.mem.indexOf(u8, try readFile(tmp, "orders.json", &buf), "two.test") == null);
+}
+
+test "rename and delete a collection" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var app: App = undefined;
+    try testApp(&app, tmp);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try addRequests(&app, &.{ "one.test", "two.test" });
+    try h.send("gmbeta\r:coll\rnalpha\r");
+    try h.send("n../x\r");
+    try h.expectVisible("Pick a name");
+    try h.send("nBETA\r");
+    try h.expectVisible("already exists");
+
+    // `alpha` is selected. Renaming re-sorts and keeps it selected.
+    try h.send("r\x15gamma\r");
+    try testing.expectEqualStrings("gamma", app.selectedCollection().?.name);
+    try tmp.dir.access(testing.io, "gamma.json", .{});
+
+    try h.send("k\x04");
+    try h.expectVisible("Delete this collection and its 1 request?");
+    try h.send("\r");
+    try testing.expectEqual(2, app.collections.items.len);
+    try h.send("\x04\t\r");
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "beta.json", .{}));
+    try testing.expectEqual(1, app.entries.items.len);
+
+    // `all` is not a collection.
+    try h.send("g\x04r");
+    try testing.expectEqual(null, app.confirm);
+    try testing.expectEqual(.closed, app.prompt_mode);
+    try h.send("\r");
+    try h.expectVisible("two.test");
+}
+
+test "a change made elsewhere is kept, and quitting warns once" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var app: App = undefined;
+    try testApp(&app, tmp);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try addRequests(&app, &.{"one.test"});
+    try h.send("mapi\r");
+    const theirs = "{\"requests\": []}";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "api.json", .data = theirs });
+    try h.send("e/v2");
+    _ = h.press(.escape);
+    try h.expectVisible("changed outside Magellan");
+    _ = h.press(.escape);
+    try h.expectVisible("Not saved");
+    try h.send("\x03");
+    try h.expectStillRunning();
+    try h.expectVisible("Quit again to lose it.");
+    // Doing anything else first warns again.
+    try h.send("j\x03");
+    try h.expectStillRunning();
+    try h.send(":quit\r");
+    try h.expectQuit();
+    var buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(theirs, try readFile(tmp, "api.json", &buf));
+}
+
+test "an unreadable collection is reported and left alone" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "bad.json", .data = "{oops" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "notes.txt", .data = "" });
+    var app: App = undefined;
+    try testApp(&app, tmp);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try h.expectVisible("Could not read bad.json");
+    try h.send(":coll\rnbad\r");
+    try h.expectVisible("already exists");
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("{oops", try readFile(tmp, "bad.json", &buf));
 }
