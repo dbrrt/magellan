@@ -1,7 +1,7 @@
 //! Named groups of requests, one JSON file each.
 
 const std = @import("std");
-const http = @import("http.zig");
+const request = @import("request.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -49,7 +49,7 @@ pub fn checkName(name: []const u8) error{BadName}!void {
     }
 }
 
-const File = struct { requests: []const http.Draft };
+const File = struct { requests: []const request.Draft };
 
 /// The directory holding the collection files.
 pub const Storage = struct {
@@ -84,19 +84,15 @@ pub const Storage = struct {
 
     /// Reads a collection's requests into `arena`. Anything unexpected in the
     /// file is an error, because saving would drop it.
-    pub fn load(self: Storage, arena: Allocator, collection: *Collection) ![]const http.Draft {
+    pub fn load(self: Storage, arena: Allocator, collection: *Collection) ![]const request.Draft {
         var buf: [max_name + extension.len]u8 = undefined;
         const bytes = try self.dir.readFileAlloc(self.io, fileName(&buf, collection.name), arena, .limited(max_file));
         const file = try std.json.parseFromSliceLeaky(File, arena, bytes, .{});
-        for (file.requests) |draft| switch (draft.method) {
-            .CONNECT, .TRACE => return error.UnsupportedMethod,
-            else => {},
-        };
         collection.seen = hash(bytes);
         return file.requests;
     }
 
-    pub fn save(self: Storage, collection: *Collection, drafts: []const http.Draft) !void {
+    pub fn save(self: Storage, collection: *Collection, drafts: []const request.Draft) !void {
         errdefer collection.unsaved = true;
         const json = try std.json.Stringify.valueAlloc(self.gpa, File{ .requests = drafts }, .{ .whitespace = .indent_2 });
         defer self.gpa.free(json);
@@ -164,7 +160,7 @@ fn hash(bytes: []const u8) u64 {
     return std.hash.Wyhash.hash(0, bytes);
 }
 
-/// A sentence for the user, covering this file's errors and http's.
+/// A sentence for the user, covering this file's errors and request's.
 pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.BadName => "Pick a name of up to 64 bytes, without / \\ or :, that is not \"all\" and does not start with a dot.",
@@ -173,7 +169,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.NoStorage => "Collections cannot be saved, because the data directory is not available.",
         error.AccessDenied, error.PermissionDenied => "Permission denied.",
         error.NoSpaceLeft => "The disk is full.",
-        else => http.describe(err),
+        else => request.describe(err),
     };
 }
 
@@ -196,7 +192,7 @@ test "a saved collection loads back exactly" {
     defer storage.close();
     const saved = try Collection.create(testing.allocator, "my api é");
     defer saved.destroy(testing.allocator);
-    const drafts = [_]http.Draft{
+    const drafts = [_]request.Draft{
         .{ .method = .POST, .url = "a.test/é", .headers = "A: 1\nbroken", .body = "{\n\t\"q\": \"\\\"\"\n}\n### x\n" },
         .{ .url = "" },
     };
@@ -207,7 +203,7 @@ test "a saved collection loads back exactly" {
     try testing.expectEqualStrings("my api é", names[0]);
     const loaded = try Collection.create(testing.allocator, names[0]);
     defer loaded.destroy(testing.allocator);
-    try testing.expectEqualDeep(@as([]const http.Draft, &drafts), try storage.load(arena.allocator(), loaded));
+    try testing.expectEqualDeep(@as([]const request.Draft, &drafts), try storage.load(arena.allocator(), loaded));
     try testing.expectEqual(saved.seen, loaded.seen);
 
     const stat = try tmp.dir.statFile(testing.io, "my api é.json", .{});

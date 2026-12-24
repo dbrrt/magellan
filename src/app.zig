@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const zui = @import("zui");
+const request = @import("request.zig");
 const http = @import("http.zig");
 const theme = @import("theme.zig");
 const Entry = @import("entry.zig").Entry;
@@ -14,12 +15,7 @@ const Rect = zui.Rect;
 
 pub const version = "0.1.0";
 
-const methods = [_]http.Method{ .GET, .POST, .PUT, .PATCH, .DELETE, .HEAD, .OPTIONS };
-const method_names = blk: {
-    var names: [methods.len][]const u8 = undefined;
-    for (methods, 0..) |m, i| names[i] = @tagName(m);
-    break :blk names;
-};
+const method_names = std.meta.fieldNames(request.Method);
 
 /// Drawn by ziglet at build time, see build.zig.
 const logo = @embedFile("logo");
@@ -28,7 +24,8 @@ const info_width = 32;
 const header_height = 6;
 
 const View = enum { collections, requests, request, response };
-const Field = enum(usize) { method, url, headers, body };
+/// In tab order. Only GraphQL has variables.
+const Field = enum(usize) { method, url, headers, body, variables };
 const PromptMode = enum {
     closed,
     command,
@@ -76,6 +73,7 @@ pub const App = struct {
     url: zui.TextInput,
     headers: zui.TextArea,
     body: zui.TextArea,
+    variables: zui.TextArea,
 
     // Response
     viewer: Viewer = .{},
@@ -101,25 +99,25 @@ pub const App = struct {
             .gpa = gpa,
             .io = io,
             .method = .{
-                .options = &method_names,
+                .options = method_names,
                 .selected = 0,
-                .max_popup_height = methods.len,
+                .max_popup_height = method_names.len,
                 .popup_selected_style = theme.cursor(theme.row_ok),
                 .focused_style = theme.cursor(theme.row_ok),
             },
             .url = .init(gpa),
             .headers = .init(gpa),
             .body = .init(gpa),
+            .variables = .init(gpa),
             .command = .init(gpa),
             .filter = .init(gpa),
             .name = .init(gpa),
         };
-        app.url.placeholder = "https://api.example.com/users";
-        app.headers.placeholder = "Accept: application/json";
-        app.body.placeholder = "{\"name\": \"value\"}";
+        app.variables.placeholder = "{\"name\": \"value\"}";
         app.url.placeholder_style = theme.hint;
         app.headers.placeholder_style = theme.hint;
         app.body.placeholder_style = theme.hint;
+        app.variables.placeholder_style = theme.hint;
         return app;
     }
 
@@ -134,6 +132,7 @@ pub const App = struct {
         self.url.deinit();
         self.headers.deinit();
         self.body.deinit();
+        self.variables.deinit();
         self.command.deinit();
         self.filter.deinit();
         self.name.deinit();
@@ -162,7 +161,7 @@ pub const App = struct {
         self.refresh();
     }
 
-    fn add(self: *App, draft: http.Draft, c: ?*Collection) !*Entry {
+    fn add(self: *App, draft: request.Draft, c: ?*Collection) !*Entry {
         try self.visible.ensureTotalCapacity(self.gpa, self.entries.items.len + 1);
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
         const entry = try Entry.create(self.gpa, draft);
@@ -172,11 +171,11 @@ pub const App = struct {
     }
 
     /// Adds a request to the shown collection and opens it in the editor.
-    pub fn open(self: *App, draft: http.Draft) !void {
+    pub fn open(self: *App, draft: request.Draft) !void {
         try self.openIn(draft, self.scope);
     }
 
-    fn openIn(self: *App, draft: http.Draft, c: ?*Collection) !void {
+    fn openIn(self: *App, draft: request.Draft, c: ?*Collection) !void {
         const entry = try self.add(draft, c);
         // A filter could hide the new row.
         self.filter.clear();
@@ -379,7 +378,7 @@ pub const App = struct {
     fn save(self: *App, c: *Collection) !void {
         errdefer c.unsaved = true;
         const storage = self.storage orelse return error.NoStorage;
-        var drafts: std.ArrayList(http.Draft) = .empty;
+        var drafts: std.ArrayList(request.Draft) = .empty;
         defer drafts.deinit(self.gpa);
         for (self.entries.items) |entry| {
             if (entry.collection == c and !entry.isBlank()) try drafts.append(self.gpa, entry.draft());
@@ -431,6 +430,7 @@ pub const App = struct {
             },
             .headers => _ = try self.headers.handleKey(key),
             .body => _ = try self.body.handleKey(key),
+            .variables => _ = try self.variables.handleKey(key),
         }
     }
 
@@ -639,12 +639,14 @@ pub const App = struct {
 
     fn edit(self: *App) !void {
         const entry = self.current orelse return;
-        self.method.selected = std.mem.indexOfScalar(http.Method, &methods, entry.method);
+        self.method.selected = @intFromEnum(entry.method);
         self.headers.scroll = 0;
         self.body.scroll = 0;
+        self.variables.scroll = 0;
         try self.url.setText(entry.url);
         try self.headers.setText(entry.headers);
         try self.body.setText(entry.body);
+        try self.variables.setText(entry.variables);
         self.focus.set(@intFromEnum(Field.url));
         self.view_kind = .request;
     }
@@ -652,10 +654,11 @@ pub const App = struct {
     fn store(self: *App) !void {
         const entry = self.current orelse return;
         try entry.set(self.gpa, .{
-            .method = methods[self.method.selected orelse 0],
+            .method = self.editedMethod(),
             .url = self.url.text(),
             .headers = self.headers.text(),
             .body = self.body.text(),
+            .variables = self.variables.text(),
         });
         // Editing goes on if the file cannot be written; quitting warns.
         if (entry.collection) |c| self.save(c) catch |err|
@@ -733,12 +736,18 @@ pub const App = struct {
         return @enumFromInt(self.focus.index);
     }
 
+    fn editedMethod(self: *const App) request.Method {
+        return @enumFromInt(self.method.selected orelse 0);
+    }
+
     fn syncFocus(self: *App) void {
+        self.focus.count = if (self.editedMethod() == .GRAPHQL) 5 else 4;
         const editing = self.view_kind == .request;
         self.method.focused = editing and self.field() == .method;
         self.url.focused = editing and self.field() == .url;
         self.headers.focused = editing and self.field() == .headers;
         self.body.focused = editing and self.field() == .body;
+        self.variables.focused = editing and self.field() == .variables;
     }
 
     // --- view -------------------------------------------------------------
@@ -1032,10 +1041,14 @@ pub const App = struct {
             .new, .cancelled => theme.row_new,
             .sending => theme.row_sending,
             .failed => theme.row_error,
-            .done => switch ((entry.response() orelse return theme.row_error).status) {
-                0...299 => theme.row_ok,
-                300...399 => theme.row_redirect,
-                else => theme.row_error,
+            .done => {
+                const response = entry.response() orelse return theme.row_error;
+                if (response.failed) return theme.row_error;
+                return switch (response.status) {
+                    0...299 => theme.row_ok,
+                    300...399 => theme.row_redirect,
+                    else => theme.row_error,
+                };
             },
         };
     }
@@ -1045,15 +1058,15 @@ pub const App = struct {
         const method_area = Rect.init(area.x, area.y, 12, 3);
         const url_area = Rect.init(12, area.y, area.width - 12, 3);
         const rest = Rect.init(area.x, area.y + 3, area.width, area.height - 3);
-        const wide = area.width >= 80;
-        const headers_area = if (wide)
-            Rect.init(rest.x, rest.y, rest.width / 2, rest.height)
-        else
-            Rect.init(rest.x, rest.y, rest.width, rest.height / 2);
-        const body_area = if (wide)
-            Rect.init(headers_area.right(), rest.y, rest.width - headers_area.width, rest.height)
-        else
-            Rect.init(rest.x, headers_area.bottom(), rest.width, rest.height - headers_area.height);
+        const method = self.editedMethod();
+        const left, const body_area = split(rest, area.width >= 80);
+        const headers_area, const variables_area = if (method == .GRAPHQL) split(left, false) else .{ left, null };
+
+        self.url.placeholder, self.headers.placeholder, self.body.placeholder = switch (method) {
+            .GRAPHQL => .{ "https://api.example.com/graphql", "Authorization: Bearer token", "{ users { name } }, or nothing to see the schema" },
+            .GRPC => .{ "localhost:50051/package.Service/Method, or just the host to see them", "authorization: Bearer token", "{\"name\": \"value\"}" },
+            else => .{ "https://api.example.com/users", "Accept: application/json", "{\"name\": \"value\"}" },
+        };
 
         self.method.render(self.fieldBox(.method, " method ", method_area, buf), buf);
 
@@ -1062,12 +1075,34 @@ pub const App = struct {
         self.url.render(url_inner, buf);
         if (self.url.focused) frame.setCursor(self.url.cursorPosition(url_inner));
 
-        viewTextArea(&self.headers, frame, self.fieldBox(.headers, " headers ", headers_area, buf));
-        viewTextArea(&self.body, frame, self.fieldBox(.body, " body ", body_area, buf));
+        viewTextArea(&self.headers, frame, self.fieldBox(.headers, if (method == .GRPC) " metadata " else " headers ", headers_area, buf));
+        viewTextArea(&self.body, frame, self.fieldBox(.body, switch (method) {
+            .GRAPHQL => " query ",
+            .GRPC => " message ",
+            else => " body ",
+        }, body_area, buf));
+        if (variables_area) |variables|
+            viewTextArea(&self.variables, frame, self.fieldBox(.variables, " variables ", variables, buf));
 
         // Last, so it sits on top of the other fields.
         self.method.popup_style = theme.border_focused;
         self.method.renderPopup(self.method.popupArea(method_area, frame.area), buf);
+    }
+
+    /// Cuts an area in two, next to each other or one above the other.
+    fn split(area: Rect, beside: bool) struct { Rect, Rect } {
+        if (beside) {
+            const width = area.width / 2;
+            return .{
+                .init(area.x, area.y, width, area.height),
+                .init(area.x + width, area.y, area.width - width, area.height),
+            };
+        }
+        const height = area.height / 2;
+        return .{
+            .init(area.x, area.y, area.width, height),
+            .init(area.x, area.y + height, area.width, area.height - height),
+        };
     }
 
     fn fieldBox(self: *const App, which: Field, title: []const u8, area: Rect, buf: *zui.Buffer) Rect {
@@ -1678,4 +1713,50 @@ test "an unreadable collection is reported and left alone" {
     try h.expectVisible("already exists");
     var buf: [16]u8 = undefined;
     try testing.expectEqualStrings("{oops", try readFile(tmp, "bad.json", &buf));
+}
+
+test "a GraphQL request has variables and shows errors that come with a 200" {
+    var server: http.TestServer = undefined;
+    try server.start("HTTP/1.1 200 OK\r\nContent-Length: 31\r\n\r\n{\"errors\":[{\"message\":\"nope\"}]}");
+    defer server.stop();
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    var url_buffer: [64]u8 = undefined;
+    try h.send("n");
+    try h.expectNotVisible("variables");
+    try h.send(server.url(&url_buffer));
+    // GRAPHQL is the last but one method.
+    try h.send("\x1b[Z\r\x1b[F\x1b[A\r");
+    try h.expectVisible("variables");
+    try h.expectVisible("query");
+    try h.send("\t\t\t{ a }\t[1]\x12");
+    try h.expectVisible("The variables must be a JSON object.");
+    try testing.expectEqual(.request, app.view_kind);
+    try h.send("\x7f\x7f\x7f{\"n\":1}\x12");
+    try settle(&h);
+    try h.expectVisible("body(GRAPHQL)[200 with errors]");
+    try testing.expect(std.mem.endsWith(u8, server.request(), "{\"query\":\"{ a }\",\"variables\":{\"n\":1}}"));
+    _ = h.press(.escape);
+    try h.expectVisible("GRAPHQL");
+}
+
+test "a gRPC request to something else explains the failure" {
+    var server: http.TestServer = undefined;
+    try server.start("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+    defer server.stop();
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    var url_buffer: [64]u8 = undefined;
+    try app.open(.{ .method = .GRPC, .url = server.url(&url_buffer) });
+    _ = h.tick();
+    h.render();
+    try h.expectVisible("metadata");
+    try h.expectVisible("message");
+    try h.send("\x12");
+    try settle(&h);
+    try h.expectVisible("The server does not speak HTTP/2");
 }

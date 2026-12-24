@@ -1,23 +1,25 @@
 //! One row of the requests table: what to send and what came back.
 
 const std = @import("std");
+const request = @import("request.zig");
 const http = @import("http.zig");
 const display = @import("display.zig");
 const Collection = @import("collection.zig").Collection;
 const Allocator = std.mem.Allocator;
 
 pub const Entry = struct {
-    method: http.Method = .GET,
+    method: request.Method = .GET,
     // Owned by the allocator passed to `set` and `destroy`.
     url: []const u8 = "",
     headers: []const u8 = "",
     body: []const u8 = "",
+    variables: []const u8 = "",
     /// Null for a request that is not saved anywhere.
     collection: ?*Collection = null,
 
     status: Status = .new,
-    /// Owns the response. Null before sending and after a failure.
-    job: ?*http.Job = null,
+    /// Owns the response, or the details of a failure.
+    job: ?*request.Job = null,
     /// Why the last send failed.
     message: []const u8 = "",
     sent_at: ?std.Io.Timestamp = null,
@@ -28,7 +30,7 @@ pub const Entry = struct {
 
     pub const Status = enum { new, sending, done, failed, cancelled };
 
-    pub fn create(gpa: Allocator, new: http.Draft) !*Entry {
+    pub fn create(gpa: Allocator, new: request.Draft) !*Entry {
         const entry = try gpa.create(Entry);
         entry.* = .{};
         errdefer entry.destroy(gpa);
@@ -46,28 +48,38 @@ pub const Entry = struct {
         gpa.free(self.url);
         gpa.free(self.headers);
         gpa.free(self.body);
+        gpa.free(self.variables);
     }
 
     /// Replaces the request. The last response is kept until the next send.
-    pub fn set(self: *Entry, gpa: Allocator, new: http.Draft) !void {
+    pub fn set(self: *Entry, gpa: Allocator, new: request.Draft) !void {
         const url = try gpa.dupe(u8, new.url);
         errdefer gpa.free(url);
         const headers = try gpa.dupe(u8, new.headers);
         errdefer gpa.free(headers);
         const body = try gpa.dupe(u8, new.body);
+        errdefer gpa.free(body);
+        const variables = try gpa.dupe(u8, new.variables);
         self.freeDraft(gpa);
         self.method = new.method;
         self.url = url;
         self.headers = headers;
         self.body = body;
+        self.variables = variables;
     }
 
-    pub fn draft(self: *const Entry) http.Draft {
-        return .{ .method = self.method, .url = self.url, .headers = self.headers, .body = self.body };
+    pub fn draft(self: *const Entry) request.Draft {
+        return .{
+            .method = self.method,
+            .url = self.url,
+            .headers = self.headers,
+            .body = self.body,
+            .variables = self.variables,
+        };
     }
 
     pub fn isBlank(self: *const Entry) bool {
-        return self.url.len == 0 and self.headers.len == 0 and self.body.len == 0;
+        return self.url.len == 0 and self.headers.len == 0 and self.body.len == 0 and self.variables.len == 0;
     }
 
     /// Drops the response, cancelling the request if it is running.
@@ -77,12 +89,13 @@ pub const Entry = struct {
         self.response_body = "";
         self.response_headers = "";
         self.reason = "";
+        self.message = "";
     }
 
     pub fn send(self: *Entry, gpa: Allocator, io: std.Io) !void {
         self.discard();
         self.sent_at = .now(io, .awake);
-        self.job = http.Job.start(gpa, io, self.draft()) catch |err| {
+        self.job = request.Job.start(gpa, io, self.draft()) catch |err| {
             self.fail(err);
             return err;
         };
@@ -95,9 +108,15 @@ pub const Entry = struct {
     }
 
     fn fail(self: *Entry, err: anyerror) void {
-        self.discard();
-        self.message = http.describe(err);
         self.status = .failed;
+        if (self.job) |job| if (job.isDone() and job.detail.len > 0) {
+            if (display.sanitize(job.arena.allocator(), job.detail)) |detail| {
+                self.message = detail;
+                return;
+            } else |_| {}
+        };
+        self.discard();
+        self.message = request.describe(err);
     }
 
     /// Picks up a finished request. Returns whether anything changed.
@@ -109,7 +128,7 @@ pub const Entry = struct {
         return true;
     }
 
-    fn finish(self: *Entry, job: *http.Job) !void {
+    fn finish(self: *Entry, job: *request.Job) !void {
         const received = try job.outcome;
         // The task is finished, so its arena is ours to use now.
         const arena = job.arena.allocator();
@@ -119,7 +138,7 @@ pub const Entry = struct {
         self.status = .done;
     }
 
-    pub fn response(self: *const Entry) ?http.Response {
+    pub fn response(self: *const Entry) ?request.Response {
         if (self.status != .done) return null;
         return (self.job orelse return null).outcome catch null;
     }
@@ -130,10 +149,11 @@ pub const Entry = struct {
             .sending => "Sending",
             .failed => "Error",
             .cancelled => "Cancelled",
-            .done => if (self.response()) |r|
-                std.fmt.bufPrint(buf, "{d}", .{r.status}) catch "?"
-            else
-                "?",
+            .done => {
+                const r = self.response() orelse return "?";
+                if (r.grpc and r.status == 0) return "OK";
+                return std.fmt.bufPrint(buf, "{s}{d}", .{ if (r.grpc) "Code " else "", r.status }) catch "?";
+            },
         };
     }
 };
@@ -141,13 +161,14 @@ pub const Entry = struct {
 const testing = std.testing;
 
 fn createEditAndFree(gpa: Allocator) !void {
-    const entry = try Entry.create(gpa, .{ .url = "a", .headers = "b: c", .body = "d" });
+    const entry = try Entry.create(gpa, .{ .url = "a", .headers = "b: c", .body = "d", .variables = "e" });
     defer entry.destroy(gpa);
-    entry.set(gpa, .{ .method = .PUT, .url = "new", .headers = "x: y", .body = "z" }) catch |err| {
+    entry.set(gpa, .{ .method = .PUT, .url = "new", .headers = "x: y", .body = "z", .variables = "v" }) catch |err| {
         // A failed edit leaves the old request whole.
         try testing.expectEqualStrings("a", entry.url);
         try testing.expectEqualStrings("b: c", entry.headers);
         try testing.expectEqualStrings("d", entry.body);
+        try testing.expectEqualStrings("e", entry.variables);
         return err;
     };
     try testing.expectEqual(.PUT, entry.method);

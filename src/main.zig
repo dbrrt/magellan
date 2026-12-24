@@ -63,7 +63,13 @@ fn dataPath(init: std.process.Init) ?[]const u8 {
 
 test {
     _ = @import("collection.zig");
+    _ = @import("request.zig");
     _ = @import("http.zig");
+    _ = @import("graphql.zig");
+    _ = @import("grpc.zig");
+    _ = @import("hpack.zig");
+    _ = @import("http2.zig");
+    _ = @import("protobuf.zig");
     _ = @import("display.zig");
     _ = @import("app.zig");
     _ = @import("entry.zig");

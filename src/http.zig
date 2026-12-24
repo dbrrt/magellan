@@ -11,7 +11,7 @@ pub const Method = std.http.Method;
 /// Bodies are held in memory to be displayed, so they are cut off here.
 pub const max_body = 8 * 1024 * 1024;
 
-/// What the user typed, unvalidated.
+/// An HTTP request as typed, unvalidated.
 pub const Draft = struct {
     method: Method = .GET,
     url: []const u8,
@@ -38,6 +38,10 @@ pub const Response = struct {
     /// The body was longer than `max_body`.
     truncated: bool,
     elapsed_ms: i64,
+    /// The status is a gRPC code instead of an HTTP one.
+    grpc: bool = false,
+    /// The answer is an error that the status does not show.
+    failed: bool = false,
 
     pub fn header(self: Response, name: []const u8) ?[]const u8 {
         for (self.headers) |h| {
@@ -65,17 +69,10 @@ pub fn prepare(arena: Allocator, draft: Draft) DraftError!Request {
     var standard: Client.Request.Headers = .{ .user_agent = .{ .override = "magellan" } };
     var extra: std.ArrayList(std.http.Header) = .empty;
 
-    var lines = std.mem.splitScalar(u8, draft.headers, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r");
-        if (line.len == 0) continue;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
-        const name = std.mem.trimEnd(u8, line[0..colon], " \t");
-        const value = try arena.dupe(u8, std.mem.trim(u8, line[colon + 1 ..], " \t"));
-        if (!isToken(name)) return error.InvalidHeader;
-        for (value) |c| {
-            if ((c < 0x20 and c != '\t') or c == 0x7f) return error.InvalidHeader;
-        }
+    var lines: HeaderLines = .init(draft.headers);
+    while (try lines.next()) |h| {
+        const name = h.name;
+        const value = try arena.dupe(u8, h.value);
 
         // The client writes these itself; a second copy would corrupt framing.
         if (std.ascii.eqlIgnoreCase(name, "content-length") or
@@ -104,6 +101,31 @@ pub fn prepare(arena: Allocator, draft: Draft) DraftError!Request {
     };
 }
 
+/// Reads the headers the user typed, one `Name: value` per line.
+pub const HeaderLines = struct {
+    lines: std.mem.SplitIterator(u8, .scalar),
+
+    pub fn init(text: []const u8) HeaderLines {
+        return .{ .lines = std.mem.splitScalar(u8, text, '\n') };
+    }
+
+    pub fn next(self: *HeaderLines) error{InvalidHeader}!?std.http.Header {
+        while (self.lines.next()) |raw| {
+            const line = std.mem.trim(u8, raw, " \t\r");
+            if (line.len == 0) continue;
+            const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidHeader;
+            const name = std.mem.trimEnd(u8, line[0..colon], " \t");
+            const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+            if (!isToken(name)) return error.InvalidHeader;
+            for (value) |c| {
+                if ((c < 0x20 and c != '\t') or c == 0x7f) return error.InvalidHeader;
+            }
+            return .{ .name = name, .value = value };
+        }
+        return null;
+    }
+};
+
 fn standardField(h: *Client.Request.Headers, name: []const u8) ?*Client.Request.Headers.Value {
     const eql = std.ascii.eqlIgnoreCase;
     if (eql(name, "host")) return &h.host;
@@ -126,7 +148,7 @@ fn isToken(name: []const u8) bool {
 }
 
 /// Accepts a URL without a scheme: loopback hosts get http, the rest https.
-fn parseUrl(arena: Allocator, typed: []const u8) DraftError!std.Uri {
+pub fn parseUrl(arena: Allocator, typed: []const u8) DraftError!std.Uri {
     const trimmed = std.mem.trim(u8, typed, " \t\r\n");
     if (trimmed.len == 0) return error.MissingUrl;
 
@@ -255,74 +277,6 @@ pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request) !Respons
         .elapsed_ms = started.untilNow(io, .awake).toMilliseconds(),
     };
 }
-
-/// A sentence for the user. Unlisted errors fall back to their name.
-pub fn describe(err: anyerror) []const u8 {
-    return switch (err) {
-        error.MissingUrl => "Enter a URL first.",
-        error.InvalidUrl => "That URL is not valid.",
-        error.UnsupportedScheme => "Only http and https URLs are supported.",
-        error.InvalidHeader => "Each header needs its own line, as Name: value.",
-        error.ManagedHeader => "Content-Length and Transfer-Encoding are set for you. Remove them.",
-        error.BodyNotAllowed => "This method is sent without a body. Clear the body or pick POST, PUT or PATCH.",
-        error.ConnectionRefused => "Connection refused. Is the server running?",
-        error.UnknownHostName, error.NoAddressReturned => "Host not found.",
-        error.NetworkUnreachable, error.HostUnreachable => "Host unreachable.",
-        error.ConnectionResetByPeer => "The server reset the connection.",
-        error.HttpConnectionClosing => "The server closed the connection without answering.",
-        error.TlsInitializationFailed => "TLS handshake failed. The certificate may not be trusted.",
-        error.CertificateBundleLoadFailure => "Could not load the system certificates.",
-        error.HttpHeadersInvalid => "The server did not answer with valid HTTP/1.1.",
-        error.HttpContentEncodingUnsupported => "The response uses an unsupported compression.",
-        error.ResponseIncomplete, error.HttpChunkTruncated => "The connection closed before the whole response arrived.",
-        error.OutOfMemory => "Out of memory.",
-        else => @errorName(err),
-    };
-}
-
-/// A request running on another thread. Poll `done`, then read `outcome`.
-pub const Job = struct {
-    gpa: Allocator,
-    io: Io,
-    arena: std.heap.ArenaAllocator,
-    request: Request,
-    future: Io.Future(void),
-    done: std.atomic.Value(bool) = .init(false),
-    outcome: anyerror!Response = error.Pending,
-
-    pub fn start(gpa: Allocator, io: Io, draft: Draft) !*Job {
-        const job = try gpa.create(Job);
-        errdefer gpa.destroy(job);
-        job.* = .{
-            .gpa = gpa,
-            .io = io,
-            .arena = .init(gpa),
-            .request = undefined,
-            .future = undefined,
-        };
-        errdefer job.arena.deinit();
-        job.request = try prepare(job.arena.allocator(), draft);
-        job.future = try io.concurrent(run, .{job});
-        return job;
-    }
-
-    fn run(job: *Job) void {
-        job.outcome = send(job.gpa, job.arena.allocator(), job.io, job.request);
-        job.done.store(true, .release);
-    }
-
-    pub fn isDone(job: *const Job) bool {
-        return job.done.load(.acquire);
-    }
-
-    /// Cancels the request if it is still running, then frees everything,
-    /// including the response.
-    pub fn destroy(job: *Job) void {
-        job.future.cancel(job.io);
-        job.arena.deinit();
-        job.gpa.destroy(job);
-    }
-};
 
 const testing = std.testing;
 
@@ -516,17 +470,6 @@ test "a body over the limit is cut off" {
     try testing.expect(r.truncated);
 }
 
-test "destroying a job cancels a server that never answers" {
-    var server: TestServer = undefined;
-    try server.start("");
-    defer server.stop();
-    var url_buffer: [64]u8 = undefined;
-    const job = try Job.start(testing.allocator, testing.io, .{ .url = server.url(&url_buffer) });
-    try testing.io.sleep(.fromMilliseconds(50), .awake);
-    try testing.expect(!job.isDone());
-    job.destroy();
-}
-
 test "a gzip body is unpacked" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
@@ -558,7 +501,7 @@ test "broken responses are errors, not crashes" {
         if (exchange(&arena, &server, .{ .url = "" })) |r| {
             std.debug.print("accepted {s} as {d}\n", .{ reply, r.status });
             return error.TestUnexpectedResult;
-        } else |err| try testing.expect(describe(err).len > 0);
+        } else |_| {}
     }
 }
 

@@ -3,6 +3,7 @@
 ## Magellan - An API Client For Your Terminal
 
 Magellan provides a terminal UI to call your APIs, in the spirit of Postman and Insomnia.
+It speaks HTTP, GraphQL and gRPC.
 It groups your requests into collections and keeps them in one table, with their status, time and size.
 You drill into a request to edit it or read its response, the way K9s does for a cluster.
 
@@ -47,7 +48,7 @@ Magellan requires Zig 0.16.0.
       zig build -Doptimize=ReleaseSafe && ./zig-out/bin/magellan
       ```
 
-To run the tests, use `zig build test`.
+With [just](https://just.systems) installed, `just dev` builds and starts Magellan, and `just test` runs the tests. Run `just` to list every task.
 
 ---
 
@@ -123,11 +124,30 @@ A collection is a named group of requests. Open one to see only its requests, or
 * Headers go one per line, as `Name: value`.
 * A valid JSON body is sent as `application/json`, unless you set another content type.
 
+### GraphQL
+
+Pick `GRAPHQL` as the method. The editor then has a field for the query and one for its variables, a JSON object.
+
+* Leave the query empty to see the server's schema.
+* A response with errors is shown in red, even when its status is 200.
+
+### gRPC
+
+Pick `GRPC` as the method, and write the address as `host:port/package.Service/Method`. The message is JSON.
+
+* Leave out the method to see the service with its message types, or give only the host to see every service.
+* Magellan reads the message types from the server, so the server has to offer [reflection](https://grpc.io/docs/guides/reflection/).
+* A method that takes a stream accepts a list of messages. A streamed response is shown as a list, once it is complete.
+* For a stream that never ends, set a `grpc-timeout` header, such as `5S`. You then see what arrived in that time.
+* Like any URL, an address without a scheme uses TLS unless it is on localhost. Start it with `http://` for a server without TLS.
+
 ---
 
 ## Known Issues
 
 * Responses are not saved. They are gone when you quit.
 * A redirect is shown as the server sent it. It is not followed.
-* Only POST, PUT and PATCH can send a body.
+* Of the HTTP methods, only POST, PUT and PATCH can send a body.
+* A GraphQL query can hold only one operation. Subscriptions are not supported.
+* gRPC messages cannot be compressed, and `.proto` files cannot be loaded.
 * A response body is cut off after 8 MiB.
