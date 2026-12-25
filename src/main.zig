@@ -4,18 +4,22 @@ const App = @import("app.zig").App;
 const collection = @import("collection.zig");
 const bruno = @import("bruno.zig");
 const environment = @import("environment.zig");
+const http = @import("http.zig");
 const request = @import("request.zig");
 const run = @import("run.zig");
 const vars = @import("variables.zig");
 
 const usage =
-    \\Usage: magellan [url]
+    \\Usage: magellan [url] [--max-body <MiB>]
     \\       magellan run <collection> [<request>] [--env <name>] [--var <name>=<value>]...
+    \\                    [--max-body <MiB>]
     \\       magellan import <folder> [--env <name>] [--var <name>=<value>]...
     \\
     \\An API client for your terminal.
     \\
-    \\  -h, --help    Show this help
+    \\  -h, --help          Show this help
+    \\  --max-body <MiB>    Cut responses off after this much, instead of 256 MiB.
+    \\                      They are held in memory
     \\
     \\run sends every request of a collection in order, without the UI. It exits
     \\with 1 if one fails or its status is 400 or higher. Name a request, or give
@@ -42,11 +46,18 @@ pub fn main(init: std.process.Init) !void {
     var app: App = .init(init.gpa, init.io);
     defer app.deinit();
 
-    const url: ?[]const u8 = if (args.len > 1) args[1] else null;
-    if (url) |arg| {
+    var url: ?[]const u8 = null;
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
         if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help"))
             return std.Io.File.stdout().writeStreamingAll(init.io, usage);
-        if (args.len > 2 or std.mem.startsWith(u8, arg, "-")) {
+        if (std.mem.eql(u8, arg, "--max-body")) {
+            i += 1;
+            app.max_body = bodyLimit(if (i < args.len) args[i] else "");
+        } else if (url == null and !std.mem.startsWith(u8, arg, "-")) {
+            url = arg;
+        } else {
             std.debug.print("{s}", .{usage});
             std.process.exit(2);
         }
@@ -59,7 +70,7 @@ pub fn main(init: std.process.Init) !void {
     if (openStorage(init, "responses")) |storage| try app.loadResponses(storage);
     if (url) |arg| try app.open(.{ .url = arg });
 
-    zui.run(App, &app, .{ .allocator = init.gpa, .io = init.io }) catch |err| switch (err) {
+    zui.run(App, &app, .{ .allocator = init.gpa, .io = init.io, .mouse = true }) catch |err| switch (err) {
         error.NotATerminal => {
             std.debug.print("magellan: needs an interactive terminal\n", .{});
             std.process.exit(1);
@@ -72,6 +83,7 @@ fn runCollection(init: std.process.Init, args: []const [:0]const u8) !void {
     const arena = init.arena.allocator();
     var names: [2]?[]const u8 = .{ null, null };
     var environment_name: ?[]const u8 = null;
+    var max_body: usize = http.max_body;
     var variables: std.ArrayList(vars.Variable) = .empty;
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
@@ -87,6 +99,9 @@ fn runCollection(init: std.process.Init, args: []const [:0]const u8) !void {
             const variable: vars.Variable = .{ .name = args[i][0..at], .value = args[i][at + 1 ..] };
             vars.check(variable) catch fail("--var {s} has a name or value that cannot be used", .{variable.name});
             try variables.append(arena, variable);
+        } else if (std.mem.eql(u8, arg, "--max-body")) {
+            i += 1;
+            max_body = bodyLimit(if (i < args.len) args[i] else "");
         } else if (names[1] == null and !std.mem.startsWith(u8, arg, "-")) {
             names[if (names[0] == null) 0 else 1] = arg;
         } else {
@@ -111,7 +126,7 @@ fn runCollection(init: std.process.Init, args: []const [:0]const u8) !void {
         env.load(arena, environments) catch |err| fail("cannot read the environment {s}: {t}", .{ file.name, err });
         try variables.appendSlice(arena, env.variables);
     }
-    const context: request.Context = .{ .variables = variables.items, .home = init.environ_map.get("HOME") orelse "" };
+    const context: request.Context = .{ .variables = variables.items, .home = init.environ_map.get("HOME") orelse "", .max_body = max_body };
 
     var out_buffer: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(init.io, &out_buffer);
@@ -221,6 +236,12 @@ fn openStorage(init: std.process.Init, folder: []const u8) ?collection.Storage {
     };
 }
 
+fn bodyLimit(typed: []const u8) usize {
+    const mib = std.fmt.parseInt(u32, typed, 10) catch 0;
+    if (mib == 0) fail("--max-body needs a number of MiB, such as 1024", .{});
+    return std.math.mul(usize, mib, 1024 * 1024) catch fail("--max-body {s} is too much", .{typed});
+}
+
 fn fail(comptime fmt: []const u8, args: anytype) noreturn {
     std.debug.print("magellan: " ++ fmt ++ "\n", args);
     std.process.exit(1);
@@ -260,6 +281,7 @@ test {
     _ = @import("hpack.zig");
     _ = @import("http2.zig");
     _ = @import("protobuf.zig");
+    _ = @import("snappy.zig");
     _ = @import("display.zig");
     _ = @import("app.zig");
     _ = @import("entry.zig");

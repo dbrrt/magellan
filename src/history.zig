@@ -10,6 +10,8 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
 const extension = ".responses";
+/// How many responses a request keeps, with the last one.
+pub const per_request = 10;
 /// Bodies over this are not kept, nor is what goes over the total.
 pub const max_body = 8 * 1024 * 1024;
 const max_total = 64 * 1024 * 1024;
@@ -63,7 +65,8 @@ pub fn fingerprint(items: []const Item) u64 {
     return hash.final();
 }
 
-/// Replaces what is kept for a collection.
+/// Replaces what is kept for a collection. A request can have several items.
+/// Those that come first are the last to be left out.
 pub fn write(arena: Allocator, io: Io, dir: Io.Dir, name: []const u8, items: []const Item) !void {
     var records: std.ArrayList(Record) = .empty;
     var bodies: std.ArrayList([]const u8) = .empty;

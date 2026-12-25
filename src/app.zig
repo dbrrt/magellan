@@ -9,9 +9,11 @@ const graphql = @import("graphql.zig");
 const Workspace = @import("graphql_workspace.zig").Workspace;
 const theme = @import("theme.zig");
 const Entry = @import("entry.zig").Entry;
+const Answer = @import("entry.zig").Answer;
 const collection = @import("collection.zig");
 const Collection = collection.Collection;
-const Viewer = @import("display.zig").Viewer;
+const display = @import("display.zig");
+const Viewer = display.Viewer;
 const AuthForm = @import("auth_form.zig").AuthForm;
 const environment = @import("environment.zig");
 const history = @import("history.zig");
@@ -40,6 +42,8 @@ const View = enum { collections, requests, request, response, docs, environments
 /// In tab order. Only GraphQL has variables and operations, and only gRPC a
 /// .proto file.
 const Field = enum { method, url, headers, body, variables, operation, proto };
+/// Where something is on screen. Nothing is inside an empty area.
+const Tile = struct { box: Rect = .{}, inner: Rect = .{} };
 const PromptMode = enum {
     closed,
     command,
@@ -64,6 +68,10 @@ const command_names = std.meta.fieldNames(Command);
 /// Idle ticks a message stays up, at the default 100 ms per tick.
 const flash_ticks = 50;
 
+/// Responses are written at most this often, because every one of a collection
+/// is written again.
+const keep_interval_ms = 3000;
+
 pub const App = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -82,6 +90,11 @@ pub const App = struct {
 
     /// Where the last responses are kept. Without it they are lost on quitting.
     response_storage: ?collection.Storage = null,
+    /// Something changed since they were written.
+    responses_changed: bool = false,
+    responses_kept_at: ?std.Io.Timestamp = null,
+    /// Where a response body is cut off.
+    max_body: usize = http.max_body,
 
     /// Where environments are saved. Without it they cannot be created.
     environment_storage: ?collection.Storage = null,
@@ -93,6 +106,7 @@ pub const App = struct {
     environment_cursor: usize = 0,
     /// The variables being edited, one per line.
     environment_text: zui.TextArea,
+    environment_area: Rect = .{},
     /// Where `~` leads in a file name.
     home: []const u8 = "",
 
@@ -122,6 +136,11 @@ pub const App = struct {
     wide: bool = false,
     /// Whether it had room for the docs as well.
     docs_fit: bool = false,
+    /// What the last screen had, for the mouse.
+    fields: std.EnumArray(Field, Tile) = .initFill(.{}),
+    response_tile: Tile = .{},
+    docs_tile: Tile = .{},
+    method_popup: Rect = .{},
 
     // Response
     viewer: Viewer = .{},
@@ -246,8 +265,11 @@ pub const App = struct {
                 error.OutOfMemory => |e| return e,
                 else => continue,
             };
+            // The items of one request share an index.
+            var found: std.AutoHashMapUnmanaged(usize, *Entry) = .empty;
             for (items) |item| {
-                const entry = try self.findSent(arena.allocator(), c, item) orelse continue;
+                const entry = found.get(item.index) orelse try self.findSent(arena.allocator(), c, item) orelse continue;
+                try found.put(arena.allocator(), item.index, entry);
                 try entry.restore(self.gpa, self.io, item.response, item.location, item.sent);
             }
             c.responses = history.fingerprint(items);
@@ -280,22 +302,37 @@ pub const App = struct {
             defer arena.deinit();
             const a = arena.allocator();
             var items: std.ArrayList(history.Item) = .empty;
+            var older: std.ArrayList(history.Item) = .empty;
             var index: usize = 0;
             for (self.entries.items) |entry| if (entry.collection == c and !entry.isBlank()) {
                 defer index += 1;
-                try items.append(a, .{
-                    .index = index,
-                    .key = try history.keyOf(a, entry.draft()),
-                    .sent = entry.sent_ms,
-                    .location = entry.location,
-                    .response = entry.response() orelse continue,
-                });
+                if (entry.response() == null and entry.past.items.len == 0) continue;
+                const key = try history.keyOf(a, entry.draft());
+                if (entry.response()) |response| try items.append(a, itemOf(&entry.last, response, index, key));
+                for (entry.past.items) |*answer|
+                    if (answer.response()) |response| try older.append(a, itemOf(answer, response, index, key));
             };
+            try items.appendSlice(a, older.items);
             const now = history.fingerprint(items.items);
             if (now == c.responses) continue;
             try history.write(a, self.io, storage.dir, c.name, items.items);
             c.responses = now;
         }
+    }
+
+    fn itemOf(answer: *const Answer, response: request.Response, index: usize, key: u64) history.Item {
+        return .{ .index = index, .key = key, .sent = answer.sent_ms, .location = answer.location, .response = response };
+    }
+
+    /// Writes the responses while Magellan runs, so that not many are lost if
+    /// it is killed.
+    fn keepSoon(self: *App) void {
+        if (!self.responses_changed) return;
+        const now: std.Io.Timestamp = .now(self.io, .awake);
+        if (self.responses_kept_at) |at| if (at.durationTo(now).toMilliseconds() < keep_interval_ms) return;
+        self.responses_changed = false;
+        self.keepResponses() catch |err| self.flashErrorFmt("The responses are not saved. {s}", .{collection.describe(err)});
+        self.responses_kept_at = .now(self.io, .awake);
     }
 
     /// Takes ownership of `storage`, reads every environment in it, and goes
@@ -343,10 +380,12 @@ pub const App = struct {
 
     pub fn update(self: *App, event: zui.Event) zui.Cmd {
         for (self.entries.items) |entry| {
-            if (entry.collect() and entry == self.current) self.showResponse();
+            if (!entry.collect()) continue;
+            self.responses_changed = true;
+            if (entry == self.current and entry.shown == 0) self.showResponse();
         }
         switch (event) {
-            .key => |key| {
+            .key => |pressed| if (readable(pressed)) |key| {
                 if (key.matches('c', .{ .ctrl = true })) {
                     self.askQuit();
                 } else {
@@ -355,9 +394,11 @@ pub const App = struct {
                     self.handleKey(key) catch |err| self.explain(err);
                 }
             },
+            .mouse => |mouse| self.handleMouse(mouse) catch |err| self.explain(err),
             .tick => {
                 self.spinner.tick();
                 self.flash_left -|= 1;
+                self.keepSoon();
             },
             .resize => {},
         }
@@ -367,6 +408,15 @@ pub const App = struct {
         self.syncFocus();
         self.syncWorkspace();
         return if (self.quit) .quit else .none;
+    }
+
+    /// Control characters must not end up in a text, where nobody sees them.
+    /// Terminals send ctrl-space as one of them.
+    fn readable(key: zui.Key) ?zui.Key {
+        if (!key.is(.char)) return key;
+        const c = key.code.char;
+        if (c == 0) return .{ .code = .{ .char = ' ' }, .mods = .{ .ctrl = true, .alt = key.mods.alt } };
+        return if (c < 0x20 or (c >= 0x7f and c < 0xa0)) null else key;
     }
 
     fn explain(self: *App, err: anyerror) void {
@@ -392,6 +442,97 @@ pub const App = struct {
             .environments => try self.environmentsKey(key),
             .environment => try self.environmentKey(key),
         }
+    }
+
+    fn handleMouse(self: *App, mouse: zui.MouseEvent) !void {
+        if (self.confirm != null or self.auth_form != null) return;
+        switch (mouse.action) {
+            .scroll_up => try self.scroll(mouse.position(), .{ .code = .up }),
+            .scroll_down => try self.scroll(mouse.position(), .{ .code = .down }),
+            .press => if (mouse.button == .left and self.prompt_mode == .closed) try self.click(mouse.position()),
+            .release, .drag => {},
+        }
+    }
+
+    /// Scrolls what is under the mouse, without going there. Lists and texts
+    /// move their cursor, as the arrow keys do.
+    fn scroll(self: *App, at: zui.Position, key: zui.Key) !void {
+        for (0..zui.MouseEvent.scroll_step) |_| {
+            if (self.method.open) {
+                _ = self.method.handleKey(key);
+                continue;
+            }
+            switch (self.view_kind) {
+                .request, .response, .docs => if (self.response_tile.box.contains(at)) {
+                    _ = self.viewer.handleKey(key);
+                } else if (self.docs_tile.box.contains(at)) {
+                    _ = try self.gql.docs.handleKey(key);
+                } else if (self.view_kind == .request and self.prompt_mode == .closed) switch (self.field()) {
+                    .headers, .body, .variables => |which| if (self.fields.get(which).box.contains(at)) try self.editorKey(key),
+                    else => {},
+                },
+                else => if (self.prompt_mode == .closed) try self.handleKey(key),
+            }
+        }
+    }
+
+    /// Goes to the tile that is clicked, and to the place in its text.
+    fn click(self: *App, at: zui.Position) !void {
+        switch (self.view_kind) {
+            .request, .response, .docs => {},
+            .environment => return clickText(&self.environment_text, self.environment_area, at),
+            else => return,
+        }
+        // Lists on top of the tiles go first.
+        const was_open = self.method.open;
+        if (was_open) {
+            const inner = (zui.Block{}).innerArea(self.method_popup);
+            if (inner.contains(at)) {
+                self.method.highlight = self.method.offset + (at.y - inner.y);
+                _ = self.method.handleKey(.{ .code = .enter });
+                return;
+            }
+            self.method.closePopup();
+        }
+        if (self.view_kind == .request and self.editedMethod() == .GRAPHQL and try self.gql.clickPopup(&self.body, at)) return;
+
+        for (std.enums.values(Field)) |which| {
+            const tile = self.fields.get(which);
+            if (!tile.box.contains(at)) continue;
+            self.focusEditor(which);
+            self.gql.closePopup();
+            switch (which) {
+                .method => if (!was_open) self.method.openPopup(),
+                .url => clickInput(&self.url, tile.inner, at),
+                .headers => clickText(&self.headers, tile.inner, at),
+                .body => clickText(&self.body, tile.inner, at),
+                .variables => clickText(&self.variables, tile.inner, at),
+                .operation => clickInput(&self.operation, tile.inner, at),
+                .proto => clickInput(&self.proto, tile.inner, at),
+            }
+            return;
+        }
+        const to: View = if (self.response_tile.box.contains(at)) .response else if (self.docs_tile.box.contains(at)) .docs else return;
+        // Everything outside the editor works with what is stored.
+        if (self.view_kind == .request) try self.store();
+        self.view_kind = to;
+    }
+
+    fn clickText(editor: *zui.TextArea, area: Rect, at: zui.Position) void {
+        if (!area.contains(at)) return;
+        const text = editor.text();
+        var start: usize = 0;
+        for (0..@as(usize, editor.scroll) + (at.y - area.y)) |_|
+            start = (std.mem.indexOfScalarPos(u8, text, start, '\n') orelse {
+                editor.cursor = text.len;
+                return;
+            }) + 1;
+        const end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+        editor.cursor = start + zui.text.truncate(text[start..end], at.x - area.x).len;
+    }
+
+    fn clickInput(input: *zui.TextInput, area: Rect, at: zui.Position) void {
+        if (area.contains(at)) input.cursor = zui.text.truncate(input.text(), input.offset + (at.x - area.x)).len;
     }
 
     fn requestsKey(self: *App, key: zui.Key) !void {
@@ -719,6 +860,8 @@ pub const App = struct {
             if (entry.collection == c and !entry.isBlank()) try drafts.append(self.gpa, entry.draft());
         }
         try storage.save(c, drafts.items);
+        // Responses are found again by what was sent, and where that is.
+        self.responses_changed = true;
     }
 
     fn askName(self: *App, mode: PromptMode, initial: []const u8) !void {
@@ -781,7 +924,16 @@ pub const App = struct {
         if (key.matches('x', .{ .ctrl = true })) return self.cancel();
         if (!self.method.open and self.editedMethod() == .GRAPHQL) {
             if (key.matches('g', .{ .ctrl = true })) return self.openDocs();
-            if (self.field() == .body and try self.gql.queryKey(&self.body, key)) return;
+            if (self.field() == .body and try self.gql.queryKey(&self.body, key)) {
+                if (key.matches(' ', .{ .ctrl = true }) and self.gql.popup == null)
+                    self.flashInfo(if (self.gql.schema != null)
+                        "There is nothing to suggest here."
+                    else if (self.gql.job != null)
+                        "The schema is still loading."
+                    else
+                        "There are no suggestions without a schema.");
+                return;
+            }
             if (self.workspace() and key.is(.tab) and !key.mods.shift and self.focus.isLast()) {
                 try self.store();
                 self.view_kind = .response;
@@ -840,7 +992,8 @@ pub const App = struct {
 
     /// Goes back to the editor, which still has the text of this request.
     fn focusEditor(self: *App, which: Field) void {
-        self.focus.set(@intFromEnum(which));
+        // The last field of gRPC is where GraphQL has its variables.
+        self.focus.set(if (which == .proto) 4 else @intFromEnum(which));
         self.view_kind = .request;
     }
 
@@ -865,7 +1018,7 @@ pub const App = struct {
             else => false,
         });
         if (asks and self.fetches_schema and self.auth_form == null)
-            self.gql.fetch(self.edited(entry), .{ .variables = self.activeVariables(), .home = self.home });
+            self.gql.fetch(self.edited(entry), self.context());
         self.gql.check(self.body.text(), self.variables.text(), self.operation.text());
     }
 
@@ -884,6 +1037,10 @@ pub const App = struct {
         if (key.matches('n', .{})) return self.find(.next);
         if (key.code == .char and key.code.char == 'N') return self.find(.previous);
         if (key.matches('f', .{})) return self.follow();
+        if (key.matches('[', .{})) return self.showOlder();
+        if (key.matches(']', .{})) return self.showNewer();
+        if (key.matches('p', .{})) return self.turnPart(true);
+        if (key.code == .char and key.code.char == 'P') return self.turnPart(false);
         if (key.matches('w', .{})) {
             if (self.finishedResponse() == null) return self.flashError("There is no response to save.");
             return self.askName(.save, "");
@@ -900,20 +1057,69 @@ pub const App = struct {
         _ = self.viewer.handleKey(key);
     }
 
-    /// The response of the current request, if it has one.
+    /// The response that is looked at, if there is one.
     fn finishedResponse(self: *const App) ?request.Response {
-        return (self.current orelse return null).response();
+        return (self.current orelse return null).viewed().response();
+    }
+
+    fn showOlder(self: *App) void {
+        const entry = self.current orelse return;
+        if (entry.shown == entry.past.items.len) return self.flashError("There is no earlier response.");
+        entry.shown += 1;
+        self.showResponse();
+    }
+
+    fn showNewer(self: *App) void {
+        const entry = self.current orelse return;
+        if (entry.shown == 0) return self.flashError("This is the last response.");
+        entry.shown -= 1;
+        self.showResponse();
+    }
+
+    fn turnPart(self: *App, forward: bool) void {
+        const response = self.finishedResponse() orelse return;
+        const answer = self.current.?.viewed();
+        const count = display.partCount(response);
+        if (self.show_headers or count == 1) return self.flashError("All of it is shown.");
+        if (forward and answer.part + 1 == count) return self.flashError("This is the last part.");
+        if (!forward and answer.part == 0) return self.flashError("This is the first part.");
+        self.showPart(if (forward) answer.part + 1 else answer.part - 1);
+    }
+
+    fn showPart(self: *App, part: usize) void {
+        // The viewer points into the text that is about to go.
+        self.viewer.setText("");
+        self.current.?.viewed().turnTo(part);
+        self.showResponse();
     }
 
     fn find(self: *App, direction: Viewer.Direction) void {
         const needle = self.search.text();
         if (needle.len == 0) return self.flashError("Press / to say what to look for.");
-        if (!self.viewer.find(needle, direction)) self.flashErrorFmt("Nothing matches {s}.", .{zui.text.truncate(needle, 60)});
+        if (!self.findInParts(needle, direction)) self.flashErrorFmt("Nothing matches {s}.", .{zui.text.truncate(needle, 60)});
+    }
+
+    /// Looks through the other parts of a long body too, before it goes around.
+    fn findInParts(self: *App, needle: []const u8, direction: Viewer.Direction) bool {
+        const response = self.finishedResponse() orelse return self.viewer.find(needle, direction, true);
+        const count = if (self.show_headers) 1 else display.partCount(response);
+        if (count == 1) return self.viewer.find(needle, direction, true);
+        if (self.viewer.find(needle, direction, false)) return true;
+        const answer = self.current.?.viewed();
+        const start = answer.part;
+        for (1..count + 1) |turn| {
+            const part = (if (direction == .previous) start + count - turn else start + turn) % count;
+            if (!display.partContains(response, part, needle)) continue;
+            if (part != answer.part) self.showPart(part);
+            if (self.viewer.find(needle, if (direction == .previous) .bottom else .top, false)) return true;
+        }
+        return false;
     }
 
     fn follow(self: *App) !void {
         const entry = self.current orelse return;
-        try entry.follow(self.io);
+        if (entry.shown > 0) return self.flashError("Only the last response can be followed. Press ] to go back to it.");
+        try entry.follow(self.gpa, self.io);
         // The viewer pointed into the response that is gone now.
         self.viewer.setText("");
     }
@@ -1262,15 +1468,21 @@ pub const App = struct {
     fn send(self: *App, entry: *Entry) !void {
         // The viewer points into the response that is about to go.
         if (entry == self.current) self.viewer.setText("");
-        try entry.send(self.gpa, self.io, .{ .variables = self.activeVariables(), .home = self.home });
+        try entry.send(self.gpa, self.io, self.context());
+    }
+
+    fn context(self: *const App) request.Context {
+        return .{ .variables = self.activeVariables(), .home = self.home, .max_body = self.max_body };
     }
 
     fn cancel(self: *App) void {
         const entry = self.current orelse return;
         if (entry.status != .sending) return;
         if (entry.events() > 0) {
-            entry.job.?.stop();
+            entry.last.job.?.stop();
+            entry.shown = 0;
             if (entry.collect()) self.showResponse();
+            self.responses_changed = true;
             return self.flashInfo("Stopped listening.");
         }
         entry.cancel();
@@ -1296,13 +1508,16 @@ pub const App = struct {
         self.view_kind = view_kind;
         self.show_headers = false;
         self.search.clear();
+        if (self.current) |entry| entry.shown = 0;
         self.showResponse();
     }
 
     fn showResponse(self: *App) void {
         const entry = self.current orelse return;
-        entry.format() catch |err| self.explain(err);
-        self.viewer.setText(if (self.show_headers) entry.response_headers else entry.response_body);
+        const answer = entry.viewed();
+        // An answer that did not arrive yet has no text.
+        answer.format() catch |err| self.explain(err);
+        self.viewer.setText(if (self.show_headers) answer.headers else answer.body);
     }
 
     fn flashInfo(self: *App, message: []const u8) void {
@@ -1357,6 +1572,11 @@ pub const App = struct {
     pub fn view(self: *App, frame: *zui.Frame) void {
         const area = frame.area;
         const buf = frame.buffer;
+        self.fields = .initFill(.{});
+        self.response_tile = .{};
+        self.docs_tile = .{};
+        self.method_popup = .{};
+        self.environment_area = .{};
         if (area.width < 40 or area.height < 12) {
             _ = buf.setString(0, 0, "Magellan needs at least 40x12.", area.width, .{});
             return;
@@ -1441,7 +1661,7 @@ pub const App = struct {
             .request => if (self.editedMethod() == .GRAPHQL) &.{
                 .{ .key = "ctrl-r", .description = "Send" },
                 .{ .key = "ctrl-x", .description = "Cancel" },
-                .{ .key = "ctrl-n", .description = "Suggest" },
+                .{ .key = "ctrl-space", .description = "Suggest" },
                 .{ .key = "ctrl-g", .description = "Docs" },
                 .{ .key = "ctrl-t", .description = "Auth" },
                 .{ .key = "tab", .description = "Next field" },
@@ -1463,6 +1683,8 @@ pub const App = struct {
                 .{ .key = "shift-n", .description = "Previous match" },
                 .{ .key = "w", .description = "Save to a file" },
                 .{ .key = "f", .description = "Follow redirect" },
+                .{ .key = "[", .description = "Older response" },
+                .{ .key = "]", .description = "Newer response" },
                 .{ .key = "e", .description = "Edit" },
                 .{ .key = "s", .description = "Send again" },
                 .{ .key = "a", .description = "Auth" },
@@ -1510,8 +1732,9 @@ pub const App = struct {
         var time: []const u8 = "n/a";
         var size: []const u8 = "n/a";
         if (self.view_kind != .collections) if (self.current) |entry| {
-            status = entry.statusText(&bufs[0]);
-            if (entry.response()) |r| {
+            const looking = self.view_kind != .requests and self.view_kind != .environments and self.view_kind != .environment;
+            status = if (looking) entry.viewedStatusText(&bufs[0]) else entry.statusText(&bufs[0]);
+            if (if (looking) entry.viewed().response() else entry.response()) |r| {
                 time = std.fmt.bufPrint(&bufs[1], "{d}ms", .{r.elapsed_ms}) catch time;
                 size = std.fmt.bufPrint(&bufs[2], "{Bi:.1}", .{r.body.len}) catch size;
             }
@@ -1679,6 +1902,7 @@ pub const App = struct {
             .{ .text = env.file.name, .style = theme.title_detail },
             .{ .text = ") ", .style = theme.title },
         }, area, frame.buffer);
+        self.environment_area = inner;
         if (!inner.isEmpty()) viewTextArea(&self.environment_text, frame, inner);
     }
 
@@ -1758,7 +1982,7 @@ pub const App = struct {
                 entry.statusText(&text[i][0]),
                 if (response) |r| std.fmt.bufPrint(&text[i][1], "{d}ms", .{r.elapsed_ms}) catch "?" else "-",
                 if (response) |r| std.fmt.bufPrint(&text[i][2], "{Bi:.1}", .{r.body.len}) catch "?" else "-",
-                if (entry.sent_at) |at| age(&text[i][3], @divTrunc(at.durationTo(now).toMilliseconds(), 1000)) else "-",
+                if (entry.last.sent_at) |at| age(&text[i][3], @divTrunc(at.durationTo(now).toMilliseconds(), 1000)) else "-",
             };
             rows[i] = cells[i][0..pick([]const u8, &columns, &all, &cells[i])];
             styles[i] = rowStyle(entry);
@@ -1786,12 +2010,16 @@ pub const App = struct {
     }
 
     fn rowStyle(entry: *const Entry) zui.Style {
-        return switch (entry.status) {
+        return statusStyle(entry.status, entry.response());
+    }
+
+    fn statusStyle(status: Entry.Status, received: ?request.Response) zui.Style {
+        return switch (status) {
             .new, .cancelled => theme.row_new,
             .sending => theme.row_sending,
             .failed => theme.row_error,
             .done => {
-                const response = entry.response() orelse return theme.row_error;
+                const response = received orelse return theme.row_error;
                 if (response.failed) return theme.row_error;
                 return switch (response.status) {
                     0...299 => theme.row_ok,
@@ -1870,7 +2098,8 @@ pub const App = struct {
         // Last, so they sit on top of the other fields.
         if (method == .GRAPHQL) self.gql.viewPopup(&self.body, body_inner, area, buf);
         self.method.popup_style = theme.border_focused;
-        self.method.renderPopup(self.method.popupArea(method_area, frame.area), buf);
+        self.method_popup = self.method.popupArea(method_area, frame.area);
+        self.method.renderPopup(self.method_popup, buf);
     }
 
     /// Whether the docs are where the response would be.
@@ -1890,6 +2119,7 @@ pub const App = struct {
             .{ .text = search, .style = theme.title_filter },
             .{ .text = if (search.len > 0) "> " else "", .style = theme.title_filter },
         }, area, buf);
+        self.docs_tile = .{ .box = area, .inner = inner };
         if (!inner.isEmpty()) self.gql.viewDocs(inner, buf, focused);
     }
 
@@ -1915,7 +2145,7 @@ pub const App = struct {
         };
     }
 
-    fn fieldBox(self: *const App, which: Field, title: []const u8, area: Rect, buf: *zui.Buffer) Rect {
+    fn fieldBox(self: *App, which: Field, title: []const u8, area: Rect, buf: *zui.Buffer) Rect {
         const focused = self.view_kind == .request and self.field() == which;
         const block: zui.Block = .{
             .title = title,
@@ -1924,7 +2154,9 @@ pub const App = struct {
             .title_style = if (focused) theme.title else theme.border_idle,
         };
         block.render(area, buf);
-        return block.innerArea(area);
+        const inner = block.innerArea(area);
+        self.fields.set(which, .{ .box = area, .inner = inner });
+        return inner;
     }
 
     fn viewInput(input: *zui.TextInput, frame: *zui.Frame, area: Rect) void {
@@ -1941,30 +2173,45 @@ pub const App = struct {
 
     fn viewResponse(self: *App, area: Rect, buf: *zui.Buffer) void {
         const entry = self.current orelse return;
+        const answer = entry.viewed();
         var status_buf: [16]u8 = undefined;
-        const row = rowStyle(entry);
+        const row = statusStyle(entry.viewedStatus(), answer.response());
+        var age_buf: [24]u8 = undefined;
+        var place_buf: [64]u8 = undefined;
+        const place = if (entry.past.items.len == 0)
+            ""
+        else if (entry.shown == 0)
+            std.fmt.bufPrint(&place_buf, "1 of {d} ", .{entry.past.items.len + 1}) catch ""
+        else
+            std.fmt.bufPrint(&place_buf, "{d} of {d}, {s} ago ", .{
+                entry.shown + 1,
+                entry.past.items.len + 1,
+                if (answer.sent_at) |at| age(&age_buf, @divTrunc(at.durationTo(.now(self.io, .awake)).toMilliseconds(), 1000)) else "?",
+            }) catch "";
         const search = self.search.text();
         const inner = panelIn(self.paneStyle(.response), &.{
             .{ .text = if (self.show_headers) " headers(" else " body(", .style = theme.title },
             .{ .text = @tagName(entry.method), .style = theme.title_detail },
             .{ .text = ")[", .style = theme.title },
-            .{ .text = entry.statusText(&status_buf), .style = row.withBold() },
-            .{ .text = if (entry.reason.len > 0) " " else "" },
-            .{ .text = entry.reason, .style = row.withBold() },
+            .{ .text = entry.viewedStatusText(&status_buf), .style = row.withBold() },
+            .{ .text = if (answer.reason.len > 0) " " else "" },
+            .{ .text = answer.reason, .style = row.withBold() },
             .{ .text = "] ", .style = theme.title },
+            .{ .text = place, .style = theme.title },
             .{ .text = entry.name, .style = theme.title_detail },
             .{ .text = if (entry.name.len > 0) " " else "" },
-            .{ .text = if (entry.location.len > 0) entry.location else entry.url, .style = theme.title_count },
+            .{ .text = if (answer.location.len > 0) answer.location else entry.url, .style = theme.title_count },
             .{ .text = " " },
             .{ .text = if (search.len > 0) "</" else "", .style = theme.title_filter },
             .{ .text = search, .style = theme.title_filter },
             .{ .text = if (search.len > 0) "> " else "", .style = theme.title_filter },
         }, area, buf);
+        self.response_tile = .{ .box = area, .inner = inner };
         if (inner.isEmpty()) return;
 
         // The keys of the response only work while it has the focus.
         const focused = self.view_kind == .response;
-        switch (entry.status) {
+        switch (entry.viewedStatus()) {
             .new => _ = buf.setString(inner.x, inner.y, if (focused) "Not sent yet. Press s to send." else "Not sent yet. Press ctrl-r to send.", inner.width, theme.row_new),
             .cancelled => _ = buf.setString(inner.x, inner.y, if (focused) "Cancelled. Press s to send again." else "Cancelled. Press ctrl-r to send again.", inner.width, theme.row_new),
             .sending => {
@@ -2788,6 +3035,145 @@ test "suggestions are picked while typing a query" {
     try testing.expectEqual(.variables, app.field());
 }
 
+test "ctrl-space suggests, and control characters are never typed" {
+    var app: App = undefined;
+    try testGraphql(&app, "{ ");
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 40);
+    defer h.deinit();
+    try h.send("\x00");
+    try h.expectVisible("[User!]!");
+    try h.send("\x1b");
+    try h.send("\x1c\x1f");
+    try testing.expectEqualStrings("{ ", app.body.text());
+    // The other fields have nothing to suggest.
+    for ([_]Field{ .url, .headers, .variables, .operation }) |which| {
+        app.focusEditor(which);
+        _ = h.tick();
+        try h.send("\x00");
+    }
+    try testing.expectEqualStrings("g.test", app.url.text());
+    for ([_][]const u8{ app.headers.text(), app.variables.text(), app.operation.text() }) |text| try testing.expectEqualStrings("", text);
+}
+
+test "a query can start with a suggested field" {
+    var app: App = undefined;
+    try testGraphql(&app, "");
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 40);
+    defer h.deinit();
+    try h.send("\x00\t");
+    try testing.expectEqualStrings("{\n  user\n}", app.body.text());
+    try testing.expectEqual("{\n  user".len, app.body.cursor);
+    try app.body.setText("{\n  user(id: 1) {\n    \n  }\n}");
+    app.body.cursor = "{\n  user(id: 1) {\n    ".len;
+    try h.send("\x00");
+    try h.expectVisible("nick");
+    _ = h.press(.escape);
+    try app.body.setText("# ");
+    try h.send("\x00");
+    try h.expectVisible("There is nothing to suggest here.");
+}
+
+/// The middle of a tile.
+fn middle(tile: Tile) zui.Position {
+    return .{ .x = tile.box.x + tile.box.width / 2, .y = tile.box.y + tile.box.height / 2 };
+}
+
+test "a click goes to a tile and to a place in its text" {
+    var app: App = undefined;
+    try testGraphql(&app, "{\n  users { name }\n}");
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 160, 40);
+    defer h.deinit();
+    h.render();
+    for ([_]Field{ .url, .headers, .variables, .operation, .body }) |which| {
+        const at = middle(app.fields.get(which));
+        _ = h.click(at.x, at.y);
+        try testing.expectEqual(.request, app.view_kind);
+        try testing.expectEqual(which, app.field());
+    }
+    const query = app.fields.get(.body).inner;
+    _ = h.click(query.x + 4, query.y + 1);
+    try testing.expectEqual("{\n  us".len, app.body.cursor);
+    _ = h.click(query.x + 40, query.y + 1);
+    try testing.expectEqual("{\n  users { name }".len, app.body.cursor);
+    try h.send("!");
+    // What was typed is stored on the way to the response.
+    var at = middle(app.response_tile);
+    _ = h.click(at.x, at.y);
+    try testing.expectEqual(.response, app.view_kind);
+    try testing.expectEqualStrings("{\n  users { name }!\n}", app.current.?.body);
+    // The docs, next to the response.
+    try h.send("\x07");
+    h.render();
+    at = middle(app.response_tile);
+    _ = h.click(at.x, at.y);
+    try testing.expectEqual(.response, app.view_kind);
+    at = middle(app.docs_tile);
+    _ = h.click(at.x, at.y);
+    try testing.expectEqual(.docs, app.view_kind);
+    // A click next to every tile changes nothing.
+    _ = h.click(0, 39);
+    try testing.expectEqual(.docs, app.view_kind);
+}
+
+test "a click picks a method or a suggestion" {
+    var app: App = undefined;
+    try testGraphql(&app, "{ ");
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 40);
+    defer h.deinit();
+    try h.send("\x00");
+    h.render();
+    _ = h.click(app.gql.popup_area.x, app.gql.popup_area.y + 1);
+    try testing.expectEqualStrings("{ users", app.body.text());
+    try testing.expectEqual(.body, app.field());
+
+    const at = middle(app.fields.get(.method));
+    _ = h.click(at.x, at.y);
+    try testing.expect(app.method.open);
+    _ = h.click(at.x, at.y);
+    try testing.expect(!app.method.open);
+    _ = h.click(at.x, at.y);
+    h.render();
+    const grpc: u16 = @intFromEnum(request.Method.GRPC);
+    _ = h.click(app.method_popup.x + 1, app.method_popup.y + 1 + grpc);
+    try testing.expect(!app.method.open);
+    try testing.expectEqual(.GRPC, app.editedMethod());
+    h.render();
+    const proto = middle(app.fields.get(.proto));
+    _ = h.click(proto.x, proto.y);
+    try testing.expectEqual(.proto, app.field());
+}
+
+test "the wheel scrolls what is under the mouse" {
+    var app: App = undefined;
+    try testGraphql(&app, "a\nb\nc\nd\ne");
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 40);
+    defer h.deinit();
+    app.body.cursor = 0;
+    app.current.?.status = .done;
+    app.viewer.setText("1\n" ** 100);
+    h.render();
+    var at = middle(app.response_tile);
+    _ = h.sendMouse(.{ .col = at.x, .row = at.y, .button = .none, .action = .scroll_down });
+    try testing.expectEqual(3, app.viewer.top);
+    try testing.expectEqual(.request, app.view_kind);
+    try testing.expectEqual(0, app.body.cursor);
+    at = middle(app.fields.get(.body));
+    _ = h.sendMouse(.{ .col = at.x, .row = at.y, .button = .none, .action = .scroll_down });
+    try testing.expectEqual(6, app.body.cursor);
+    app.current.?.status = .new;
+
+    try addRequests(&app, &.{ "a.test", "b.test", "c.test", "d.test" });
+    try app.showRequests();
+    app.moveTo(0);
+    _ = h.sendMouse(.{ .col = 5, .row = 10, .button = .none, .action = .scroll_down });
+    try testing.expectEqual(3, app.cursor);
+}
+
 test "the docs lead to a field that is written into the query" {
     var app: App = undefined;
     try testGraphql(&app, "");
@@ -3230,4 +3616,133 @@ test "AWS keys are set up in the modal and sign the request" {
     try h.send("a\x1b[Z\x1b[C\x1b[C\tt\r");
     try testing.expectEqual(.bearer, app.current.?.auth.type);
     try testing.expectEqualStrings("", app.current.?.auth.region);
+}
+
+test "earlier responses are kept as they come, and can be looked at" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var kept = testing.tmpDir(.{ .iterate = true });
+    defer kept.cleanup();
+    {
+        var server: http.TestServer = undefined;
+        try server.start("HTTP/1.1 302 First\r\nLocation: /y\r\nContent-Length: 3\r\n\r\none");
+        defer server.stop();
+        server.second = "HTTP/1.1 200 Second\r\nContent-Length: 3\r\n\r\ntwo";
+        var app: App = undefined;
+        try testApp(&app, tmp);
+        defer app.deinit();
+        try app.loadResponses(try collection.testStorage(kept));
+        var h = try Harness.init(testing.allocator, &app, 120, 30);
+        defer h.deinit();
+        try h.send(":coll\rnapi\r\r");
+        var url: [64]u8 = undefined;
+        try app.open(.{ .url = server.url(&url) });
+        try h.send("\x12");
+        try settle(&h);
+        try h.send("[");
+        try h.expectVisible("There is no earlier response.");
+        try h.send("s");
+        try settle(&h);
+        try h.expectVisible("[200 Second] 1 of 2 ");
+        try h.expectVisible("two");
+        try h.send("[");
+        try h.expectVisible("[302 First] 2 of 2, ");
+        try h.expectVisible("one");
+        try h.send("f");
+        try h.expectVisible("Only the last response can be followed.");
+        try h.send("h");
+        try h.expectVisible("Location: /y");
+        try h.send("h]");
+        try h.expectVisible("two");
+        try h.send("]");
+        try h.expectVisible("This is the last response.");
+        // The table is about the last one, whatever was looked at.
+        try h.send("[");
+        _ = h.press(.escape);
+        try h.expectVisible("200");
+        // Not quitting stands for being killed.
+        app.responses_kept_at = null;
+        _ = h.tick();
+        try testing.expect(!app.responses_changed);
+    }
+    var app: App = undefined;
+    try testApp(&app, tmp);
+    defer app.deinit();
+    try app.loadResponses(try collection.testStorage(kept));
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try h.send("\r");
+    try h.expectVisible("[200 Second] 1 of 2 ");
+    try h.send("[");
+    try h.expectVisible("[302 First] 2 of 2, ");
+    try h.expectVisible("one");
+    // What failed since does not hide what there was.
+    _ = h.press(.escape);
+    app.current.?.last.job.?.outcome = error.Unexpected;
+    try app.current.?.set(testing.allocator, .{ .url = "ftp://x" });
+    try h.send("s\r[");
+    try h.expectVisible("[302 First] 2 of 2, ");
+}
+
+test "a long body is shown in parts and searched as a whole" {
+    const size = 2 * display.max_shown + 100;
+    const body = try testing.allocator.alloc(u8, size);
+    defer testing.allocator.free(body);
+    for (body, 0..) |*c, i| c.* = if (i % 64 == 63) '\n' else '.';
+    @memcpy(body[0..5], "Alpha");
+    @memcpy(body[display.max_shown + 64 ..][0..4], "Beta");
+    @memcpy(body[size - 30 ..][0..5], "ALPHA");
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try app.open(.{ .url = "a.test" });
+    try app.current.?.restore(testing.allocator, testing.io, .{ .status = 200, .reason = "OK", .headers = &.{}, .body = body, .truncated = false, .elapsed_ms = 1 }, "", 0);
+    _ = h.press(.escape);
+    try h.send("\r");
+    try h.expectVisible("Alpha");
+    try h.send("P");
+    try h.expectVisible("This is the first part.");
+    try h.send("G");
+    try h.expectVisible("[part 1 of 3, press p for the next one]");
+    try h.send("p");
+    try h.expectVisible("Beta");
+    try h.send("ppG");
+    try h.expectVisible("This is the last part.");
+    try h.expectVisible("[part 3 of 3, press shift-p for the one before]");
+
+    const answer = app.current.?.viewed();
+    try h.send("PP/beta\r");
+    try testing.expectEqual(1, answer.part);
+    try h.expectVisible("Beta");
+    // Around the end and back, over a part without a match.
+    try h.send("/alpha\r");
+    try testing.expectEqual(2, answer.part);
+    try h.expectVisible("ALPHA");
+    try h.send("n");
+    try testing.expectEqual(0, answer.part);
+    try h.send("N");
+    try testing.expectEqual(2, answer.part);
+    try h.send("N");
+    try testing.expectEqual(0, answer.part);
+    try h.send("/gamma\r");
+    try h.expectVisible("Nothing matches gamma.");
+    try h.send("hp");
+    try h.expectVisible("All of it is shown.");
+}
+
+test "a body is cut off where the user says" {
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    app.max_body = 3;
+    var server: http.TestServer = undefined;
+    try server.start("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabcde");
+    defer server.stop();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    var url: [64]u8 = undefined;
+    try app.open(.{ .url = server.url(&url) });
+    try h.send("\x12");
+    try settle(&h);
+    try h.expectVisible("[cut off after 3B]");
 }

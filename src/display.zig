@@ -6,8 +6,9 @@ const http = @import("http.zig");
 const theme = @import("theme.zig");
 const Allocator = std.mem.Allocator;
 
-/// How much of a body is shown. Laying out more would hold up the UI.
-pub const max_shown = 8 * 1024 * 1024;
+/// How much of a body is shown at once. Laying out more would hold up the UI.
+/// Less in tests, which are built without optimizations.
+pub const max_shown = if (@import("builtin").is_test) 64 * 1024 else 8 * 1024 * 1024;
 
 /// Response bytes are untrusted: a raw escape sequence would reach the
 /// terminal. Control characters and invalid UTF-8 become U+FFFD, tabs
@@ -100,15 +101,48 @@ fn newline(arena: Allocator, out: *std.ArrayList(u8), depth: usize) !void {
     try out.appendNTimes(arena, ' ', levels * 2);
 }
 
-pub fn body(arena: Allocator, response: http.Response) ![]const u8 {
+/// In how many parts a body is shown.
+pub fn partCount(response: http.Response) usize {
+    return @max(1, std.math.divCeil(usize, response.body.len, max_shown) catch unreachable);
+}
+
+/// The bytes of a part, counted from 0.
+fn partBytes(response: http.Response, index: usize) []const u8 {
+    return response.body[partStart(response.body, index)..partStart(response.body, index + 1)];
+}
+
+fn partStart(bytes: []const u8, index: usize) usize {
+    const at = index *| max_shown;
+    if (at == 0 or at >= bytes.len) return @min(at, bytes.len);
+    if (bytes[at] == '\n' and bytes[at - 1] == '\r') return at - 1;
+    // A character is not torn apart.
+    for (0..4) |back| if (bytes[at - back] & 0xc0 != 0x80) return at - back;
+    return at;
+}
+
+/// Whether a part has a text in it, ignoring case. Much faster than showing it.
+pub fn partContains(response: http.Response, index: usize, needle: []const u8) bool {
+    return std.ascii.indexOfIgnoreCase(partBytes(response, index), needle) != null;
+}
+
+/// The display text of a part. Only a body with a single one is indented.
+pub fn part(arena: Allocator, response: http.Response, index: usize) ![]const u8 {
     if (response.body.len == 0) return "(empty body)";
-    const long = response.body.len > max_shown;
-    const shown = try sanitize(arena, if (long) response.body[0..max_shown] else try prettyJson(arena, response.body));
-    if (!long and !response.truncated) return shown;
-    var out: std.ArrayList(u8) = .fromOwnedSlice(@constCast(shown));
+    const bytes = partBytes(response, index);
+    return sanitize(arena, if (partCount(response) > 1) bytes else try prettyJson(arena, bytes));
+}
+
+/// The display text of a part, and what the reader has to know about it.
+pub fn body(arena: Allocator, response: http.Response, index: usize) ![]const u8 {
+    const shown = try part(arena, response, index);
+    const count = partCount(response);
+    const last = index + 1 == count;
+    if (count == 1 and !response.truncated) return shown;
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, shown);
     try out.appendSlice(arena, "\n");
-    if (long) try out.print(arena, "\n[these are the first {Bi} of {Bi:.1}, save the body to see the rest]", .{ @as(u64, max_shown), response.body.len });
-    if (response.truncated) try out.print(arena, "\n[cut off after {Bi:.1}]", .{response.body.len});
+    if (count > 1) try out.print(arena, "\n[part {d} of {d}, press {s}]", .{ index + 1, count, if (last) "shift-p for the one before" else "p for the next one" });
+    if (response.truncated and last) try out.print(arena, "\n[cut off after {Bi:.1}]", .{response.body.len});
     return out.items;
 }
 
@@ -148,17 +182,21 @@ pub const Viewer = struct {
         self.reveal_match = false;
     }
 
-    pub const Direction = enum { first, next, previous };
+    /// `first` is the first one from the top of the screen, `top` and `bottom`
+    /// are the first and last of the whole text.
+    pub const Direction = enum { first, next, previous, top, bottom };
 
-    /// Jumps to a match, ignoring case and going around at the ends. `first`
-    /// is the first one from the top of the screen. Returns whether there is one.
-    pub fn find(self: *Viewer, needle: []const u8, direction: Direction) bool {
+    /// Jumps to a match, ignoring case and, if `around`, going on at the other
+    /// end. Returns whether there is one.
+    pub fn find(self: *Viewer, needle: []const u8, direction: Direction, around: bool) bool {
         if (needle.len == 0) return false;
         const visible = if (self.lines.items.len > 0) self.offsetOf(self.top) else 0;
         const found = switch (direction) {
-            .first => self.findFrom(visible, needle),
-            .next => self.findFrom(if (self.match) |at| at + 1 else visible, needle),
-            .previous => self.findBefore(self.match orelse visible, needle),
+            .first => self.findFrom(visible, needle, around),
+            .next => self.findFrom(if (self.match) |at| at + 1 else visible, needle, around),
+            .previous => self.findBefore(self.match orelse visible, needle, around),
+            .top => self.findFrom(0, needle, false),
+            .bottom => self.findBefore(self.text.len, needle, false),
         } orelse return false;
         self.match = found;
         self.reveal_match = true;
@@ -166,12 +204,12 @@ pub const Viewer = struct {
         return true;
     }
 
-    fn findFrom(self: *const Viewer, from: usize, needle: []const u8) ?usize {
+    fn findFrom(self: *const Viewer, from: usize, needle: []const u8, around: bool) ?usize {
         return std.ascii.indexOfIgnoreCasePos(self.text, @min(from, self.text.len), needle) orelse
-            std.ascii.indexOfIgnoreCase(self.text, needle);
+            if (around) std.ascii.indexOfIgnoreCase(self.text, needle) else null;
     }
 
-    fn findBefore(self: *const Viewer, before: usize, needle: []const u8) ?usize {
+    fn findBefore(self: *const Viewer, before: usize, needle: []const u8, around: bool) ?usize {
         var last: ?usize = null;
         var last_before: ?usize = null;
         var from: usize = 0;
@@ -179,7 +217,7 @@ pub const Viewer = struct {
             if (at < before) last_before = at;
             last = at;
         }
-        return last_before orelse last;
+        return last_before orelse if (around) last else null;
     }
 
     /// Where a line starts in the text. Every line is a part of it.
@@ -337,14 +375,22 @@ test "body and headers become display text" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    try testing.expectEqualStrings("(empty body)", try body(a, sample("", false)));
-    try testing.expectEqualStrings("[\n  1\n]", try body(a, sample("[1]", false)));
-    try testing.expectEqualStrings("[1\n\n[cut off after 2B]", try body(a, sample("[1", true)));
-    const long = try a.alloc(u8, max_shown + 1);
-    @memset(long, 'x');
-    const shown = try body(a, sample(long, false));
-    try testing.expect(shown.len < max_shown + 100);
-    try testing.expect(std.mem.endsWith(u8, shown, "x\n\n[these are the first 8MiB of 8.0MiB, save the body to see the rest]"));
+    try testing.expectEqualStrings("(empty body)", try body(a, sample("", false), 0));
+    try testing.expectEqualStrings("[\n  1\n]", try body(a, sample("[1]", false), 0));
+    try testing.expectEqualStrings("[1\n\n[cut off after 2B]", try body(a, sample("[1", true), 0));
+    // The parts are cut between characters and make up the whole body.
+    for ([_][]const u8{ "é", "\r\n", "日", "xx", "\x80\x80" }) |middle| {
+        const long = try a.alloc(u8, max_shown + 2);
+        @memset(long, 'x');
+        @memcpy(long[max_shown - 1 ..][0..middle.len], middle);
+        const long_sample = sample(long, true);
+        try testing.expectEqual(2, partCount(long_sample));
+        try testing.expectEqualStrings(long, try std.mem.concat(a, u8, &.{ partBytes(long_sample, 0), partBytes(long_sample, 1) }));
+        // The rest only differs for this one, and takes a while.
+        if (!std.mem.eql(u8, middle, "é")) continue;
+        try testing.expect(std.mem.endsWith(u8, try body(a, long_sample, 0), "x\n\n[part 1 of 2, press p for the next one]"));
+        try testing.expectEqualStrings("éx\n\n[part 2 of 2, press shift-p for the one before]\n[cut off after 64.0KiB]", try body(a, long_sample, 1));
+    }
     try testing.expectEqualStrings("A: 1\nB: \u{fffd}", try headers(a, sample("", false)));
 }
 
@@ -369,21 +415,26 @@ test "searching goes around, ignores case and scrolls to the match" {
     defer v.deinit(testing.allocator);
     v.setText("Key\n1\n2\n3\nab key\n4\n5\nKEY");
     // Before the first drawing there are no lines to scroll to yet.
-    try testing.expect(v.find("key", .previous));
+    try testing.expect(v.find("key", .previous, true));
     try v.layout(testing.allocator, 5, 2);
     try testing.expectEqual(7, v.top); // "ab key" takes two lines
     const steps = [_]struct { Viewer.Direction, usize }{
         .{ .next, 0 }, .{ .next, 13 }, .{ .next, 21 }, .{ .previous, 13 }, .{ .previous, 0 }, .{ .previous, 21 }, .{ .first, 21 },
     };
     for (steps) |step| {
-        try testing.expect(v.find("key", step[0]));
+        try testing.expect(v.find("key", step[0], true));
         try testing.expectEqual(step[1], v.match.?);
         const text = v.offsetOf(v.top);
         const below = if (v.top + v.height < v.lines.items.len) v.offsetOf(v.top + v.height) else v.text.len;
         try testing.expect(text <= step[1] and step[1] < below);
     }
-    try testing.expect(!v.find("nope", .next));
-    try testing.expect(!v.find("", .next));
+    // The last one, so without going around there is only the way back.
+    try testing.expect(!v.find("key", .next, false));
+    try testing.expect(v.find("key", .top, false) and v.match.? == 0);
+    try testing.expect(!v.find("key", .previous, false));
+    try testing.expect(v.find("key", .bottom, false) and v.match.? == 21);
+    try testing.expect(!v.find("nope", .next, true));
+    try testing.expect(!v.find("", .next, true));
     try testing.expectEqual(21, v.match.?);
 }
 
@@ -393,7 +444,7 @@ test "matches are marked, also across wrapped lines" {
     v.setText("日abcd\nx");
     try v.layout(testing.allocator, 4, 3);
     try testing.expectEqualStrings("cd", v.lines.items[1]);
-    try testing.expect(v.find("BC", .first));
+    try testing.expect(v.find("BC", .first, true));
     const area: zui.Rect = .init(0, 0, 4, 3);
     var buf = try zui.Buffer.init(testing.allocator, area);
     defer buf.deinit();

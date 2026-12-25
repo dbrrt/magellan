@@ -7,11 +7,13 @@ const http = @import("http.zig");
 const http2 = @import("http2.zig");
 const protobuf = @import("protobuf.zig");
 const proto = @import("proto.zig");
+const snappy = @import("snappy.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Header = std.http.Header;
 const WireReader = protobuf.WireReader;
 const flate = std.compress.flate;
+const zstd = std.compress.zstd;
 
 pub const Request = struct {
     uri: std.Uri,
@@ -25,6 +27,8 @@ pub const Request = struct {
     proto: []const u8,
     /// How to compress the messages that are sent.
     encoding: Encoding = .identity,
+    /// The answer is cut off after this many bytes, packed or not.
+    limit: usize = http.max_body,
 };
 
 /// How messages can be compressed, by the names gRPC gives it.
@@ -32,20 +36,24 @@ const Encoding = enum {
     identity,
     gzip,
     deflate,
+    snappy,
+    /// Only in answers, because `std` cannot compress it.
+    zstd,
 
     /// What the server is told it may use.
-    const accepted = "gzip, deflate";
+    const accepted = "gzip, deflate, zstd, snappy";
 
     /// gRPC means the zlib format by "deflate", as HTTP does.
     fn container(self: Encoding) flate.Container {
         return switch (self) {
-            .identity => unreachable,
+            .identity, .snappy, .zstd => unreachable,
             .gzip => .gzip,
             .deflate => .zlib,
         };
     }
 
     fn compress(self: Encoding, arena: Allocator, message: []const u8) Allocator.Error![]const u8 {
+        if (self == .snappy) return snappy.compress(arena, message);
         // This is what the compressor needs at least.
         var out: Io.Writer.Allocating = try .initCapacity(arena, 64);
         const window = try arena.alloc(u8, flate.max_window_len);
@@ -62,11 +70,23 @@ const Encoding = enum {
 
     /// Fails with `StreamTooLong` over `limit` bytes.
     fn decompress(self: Encoding, arena: Allocator, message: []const u8, limit: usize) ![]const u8 {
+        if (self == .snappy) return snappy.decompress(arena, message, limit);
         var in: Io.Reader = .fixed(message);
+        if (self == .zstd) {
+            // Too much to leave in the arena for every message of a stream.
+            const window = try std.heap.page_allocator.alloc(u8, zstd.default_window_len + zstd.block_size_max);
+            defer std.heap.page_allocator.free(window);
+            var decompressor: zstd.Decompress = .init(&in, window, .{});
+            return readAll(arena, &decompressor.reader, limit);
+        }
         const window = try arena.alloc(u8, flate.max_window_len);
         var decompressor: flate.Decompress = .init(&in, self.container(), window);
+        return readAll(arena, &decompressor.reader, limit);
+    }
+
+    fn readAll(arena: Allocator, reader: *Io.Reader, limit: usize) ![]const u8 {
         // A result as long as this limit already counts as too long.
-        return decompressor.reader.allocRemaining(arena, .limited(limit + 1)) catch |err| switch (err) {
+        return reader.allocRemaining(arena, .limited(limit + 1)) catch |err| switch (err) {
             error.ReadFailed => error.InvalidCompression,
             else => |e| e,
         };
@@ -96,8 +116,10 @@ pub fn prepare(arena: Allocator, url: []const u8, headers: []const u8, body: []c
         for ([_][]const u8{ "content-type", "content-length", "transfer-encoding", "te", "host", "connection" }) |managed| {
             if (std.mem.eql(u8, name, managed)) return error.ManagedMetadata;
         }
-        if (std.mem.eql(u8, name, "grpc-encoding"))
+        if (std.mem.eql(u8, name, "grpc-encoding")) {
             encoding = std.meta.stringToEnum(Encoding, h.value) orelse return error.UnsupportedEncoding;
+            if (encoding == .zstd) return error.UnsupportedEncoding;
+        }
         has_agent = has_agent or std.mem.eql(u8, name, "user-agent");
         try metadata.append(arena, .{ .name = name, .value = try arena.dupe(u8, h.value) });
     }
@@ -287,7 +309,7 @@ fn Client(comptime Connection: type) type {
                 try headers.append(self.arena, .{ .name = "grpc-accept-encoding", .value = Encoding.accepted });
 
             const started: Io.Timestamp = .now(self.io, .awake);
-            const reply = try self.connection.exchange(self.arena, headers.items, body, http.max_body);
+            const reply = try self.connection.exchange(self.arena, headers.items, body, self.request.limit);
             const elapsed = started.untilNow(self.io, .awake).toMilliseconds();
 
             const all = try std.mem.concat(self.arena, Header, &.{ reply.headers, reply.trailers });
@@ -338,7 +360,7 @@ fn Client(comptime Connection: type) type {
         /// unpacked. `encoding` is null if it is not known.
         fn splitMessages(self: *Self, body: []const u8, partial: bool, encoding: ?Encoding, truncated: *bool) ![]const []const u8 {
             var messages: std.ArrayList([]const u8) = .empty;
-            var room: usize = http.max_body;
+            var room: usize = self.request.limit;
             var rest = body;
             while (rest.len > 0) {
                 const whole = rest.len >= 5 and rest.len - 5 >= std.mem.readInt(u32, rest[1..5], .big);
@@ -365,7 +387,7 @@ fn Client(comptime Connection: type) type {
                 rest = rest[5 + len ..];
             }
             if (truncated.* and messages.items.len == 0)
-                return self.fail("The response is larger than {d} MiB.", .{http.max_body / (1024 * 1024)});
+                return self.fail("The response is larger than {d} MiB.", .{self.request.limit / (1024 * 1024)});
             return messages.items;
         }
 
@@ -510,6 +532,7 @@ test "bad gRPC drafts are refused" {
     try testing.expectError(error.ManagedMetadata, prepare(a, "x", "Content-Type: a/b", "", ""));
     try testing.expectError(error.InvalidHeader, prepare(a, "x", "nope", "", ""));
     try testing.expectError(error.UnsupportedEncoding, prepare(a, "x", "grpc-encoding: br", "", ""));
+    try testing.expectError(error.UnsupportedEncoding, prepare(a, "x", "grpc-encoding: zstd", "", ""));
     try testing.expectError(error.InvalidJson, prepare(a, "x", "", "{a}", ""));
     try testing.expectError(error.MissingUrl, prepare(a, "", "", "", ""));
 }
@@ -615,10 +638,11 @@ test "messages are compressed on request, and unpacked" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    // Made by Python's gzip and zlib, from the message 08 07.
+    // Made by Python's gzip and zlib and by Go's snappy, from the message 08 07.
     const packed_messages = [_]struct { []const u8, []const u8 }{
         .{ "gzip", "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\xe3\x60\x07\x00\x54\x0d\x64\x17\x02\x00\x00\x00" },
         .{ "deflate", "\x78\x9c\xe3\x60\x07\x00\x00\x19\x00\x10" },
+        .{ "snappy", "\xff\x06\x00\x00\x73\x4e\x61\x50\x70\x59\x01\x06\x00\x00\x57\x5c\x86\x43\x08\x07" },
     };
     for (packed_messages) |case| {
         const reply = try std.mem.concat(arena, u8, &.{ &.{ 1, 0, 0, 0, @intCast(case[1].len) }, case[1], "\x00\x00\x00\x00\x02\x08\x01" });
@@ -635,7 +659,7 @@ test "messages are compressed on request, and unpacked" {
         // The schema is asked for without compression.
         try testing.expectEqual(null, http2.find(script.headers[0], "grpc-encoding"));
         try testing.expectEqual(0, script.bodies[0][0]);
-        try testing.expectEqualStrings("gzip, deflate", http2.find(script.headers[1], "grpc-accept-encoding").?);
+        try testing.expectEqualStrings(Encoding.accepted, http2.find(script.headers[1], "grpc-accept-encoding").?);
         try testing.expectEqualStrings(case[0], http2.find(script.headers[1], "grpc-encoding").?);
         const sent = script.bodies[1];
         try testing.expectEqual(1, sent[0]);
@@ -643,11 +667,11 @@ test "messages are compressed on request, and unpacked" {
         const encoding = std.meta.stringToEnum(Encoding, case[0]).?;
         try testing.expectEqualStrings("\x08\x05", try encoding.decompress(arena, sent[5..], 100));
         try testing.expectError(error.StreamTooLong, encoding.decompress(arena, sent[5..], 1));
-        try testing.expectError(error.InvalidCompression, encoding.decompress(arena, "nope", 100));
+        try testing.expectError(error.InvalidCompression, encoding.decompress(arena, "nope", 200));
 
         const text = "compress me " ** 10_000;
         const small = try encoding.compress(arena, text);
-        try testing.expect(small.len < text.len / 50);
+        try testing.expect(small.len < text.len / 20);
         try testing.expectEqualStrings(text, try encoding.decompress(arena, small, text.len));
     }
 }
@@ -763,4 +787,16 @@ test "a .proto file takes the place of reflection" {
     try proto.load(arena, testing.io, path, &client.schema, &detail);
     try testing.expectEqualStrings("{\"n\":7}", (try client.run()).body);
     try testing.expectEqualStrings("/t.S/One", script.paths[0]);
+}
+
+test "zstd is unpacked, but not offered for sending" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Made by the zstd tool, from the message 08 07.
+    const message = "\x28\xb5\x2f\xfd\x04\x58\x11\x00\x00\x08\x07\x12\xec\x06\x4e";
+    try testing.expectEqualStrings("\x08\x07", try Encoding.zstd.decompress(a, message, 100));
+    try testing.expectError(error.StreamTooLong, Encoding.zstd.decompress(a, message, 1));
+    try testing.expectError(error.InvalidCompression, Encoding.zstd.decompress(a, "nope", 100));
+    try testing.expectError(error.InvalidCompression, Encoding.zstd.decompress(a, message[0..10], 100));
 }

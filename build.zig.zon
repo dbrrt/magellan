@@ -5,8 +5,8 @@
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         .zui = .{
-            .url = "git+https://github.com/dbrrt/zigtui.git#734ee4553ad3c28255e5b05cb286f5a8285da04c",
-            .hash = "zui-0.0.0-ow_1MePfBABFXdtWh0FAFP-50Aea3GF71i6mN8g6krYl",
+            .url = "git+https://github.com/dbrrt/zigtui.git#10e2584f3211863475c6d26fd99ca9a5c77d6abb",
+            .hash = "zui-0.0.0-ow_1MblOBQCNCgBY2JlK6v-AIOsAI8xTq4VJGO3uY49G",
         },
         .ziglet = .{
             .url = "git+https://github.com/dbrrt/ziglet#2466d68317e8b6537c349ecf2308775783e96a00",

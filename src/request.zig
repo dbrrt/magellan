@@ -107,6 +107,8 @@ pub const Context = struct {
     /// The answer to a GraphQL request without a query is left as it came,
     /// for `graphql_schema.zig` to read.
     raw_schema: bool = false,
+    /// Where a response body is cut off.
+    max_body: usize = http.max_body,
 };
 
 const Prepared = union(enum) {
@@ -136,6 +138,11 @@ const Prepared = union(enum) {
             }) },
         };
         if (prepared == .graphql and context.raw_schema) prepared.graphql.explore = false;
+        switch (prepared) {
+            .http => |*request| request.limit = context.max_body,
+            .graphql => |*request| request.http.limit = context.max_body,
+            .grpc => |*request| request.limit = context.max_body,
+        }
         if (draft.auth.type == .aws) try aws.sign(arena, switch (prepared) {
             .http => |*request| request,
             .graphql => |*request| &request.http,
@@ -180,7 +187,7 @@ pub fn describe(err: anyerror) []const u8 {
         error.NoPlace => "Nothing in the query has this type yet. First insert a field that leads to it.",
         error.AlreadyThere => "The query has this field already.",
         error.UnknownOperation => "The query has no operation with that name.",
-        error.UnsupportedEncoding => "Messages can be sent with gzip, deflate or identity as grpc-encoding.",
+        error.UnsupportedEncoding => "Messages can be sent with gzip, deflate, snappy or identity as grpc-encoding.",
         error.InvalidCompression => "The server sent a message that cannot be decompressed.",
         error.InvalidVariables => "The variables must be a JSON object.",
         error.InvalidJson => "The message is not valid JSON.",
@@ -405,5 +412,18 @@ test "variables are filled in everywhere, and needed outside the body" {
     }) |draft| {
         try testing.expectEqualStrings("w", draft.missing(context.variables).?);
         try testing.expectError(error.UnfilledVariable, Prepared.init(arena.allocator(), draft, context, 0));
+    }
+}
+
+test "the limit of a body reaches every protocol" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]Method{ .GET, .GRAPHQL, .GRPC }) |method| {
+        const prepared: Prepared = try .init(arena.allocator(), .{ .method = method, .url = "a.test" }, .{ .max_body = 7 }, 0);
+        try testing.expectEqual(7, switch (prepared) {
+            .http => |r| r.limit,
+            .graphql => |r| r.http.limit,
+            .grpc => |r| r.limit,
+        });
     }
 }

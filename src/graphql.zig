@@ -1,5 +1,5 @@
-//! GraphQL over HTTP, and over WebSocket for subscriptions. Without a query,
-//! asks the server for its schema.
+//! GraphQL over HTTP. Subscriptions use a WebSocket or server-sent events.
+//! Without a query, asks the server for its schema.
 
 const std = @import("std");
 const http = @import("http.zig");
@@ -13,8 +13,11 @@ pub const Request = struct {
     http: http.Request,
     /// The user left the query empty, so the answer is the schema.
     explore: bool,
-    /// What to subscribe to. `http` then only opens the connection.
+    /// What to subscribe to. `http` then only opens the connection, unless
+    /// `streams` is set.
     subscription: ?[]const u8 = null,
+    /// The user asked for server-sent events, so no WebSocket is tried.
+    streams: bool = false,
 
     /// The request a redirect asks for. The query is sent again, unless the
     /// server says to GET the answer elsewhere. Everything returned lives in
@@ -25,6 +28,7 @@ pub const Request = struct {
             .http = next,
             .explore = self.explore and next.method == .POST,
             .subscription = if (self.subscription) |payload| try arena.dupe(u8, payload) else null,
+            .streams = self.streams,
         };
     }
 };
@@ -47,21 +51,26 @@ pub fn prepare(arena: Allocator, url: []const u8, headers: []const u8, query: []
     var body: Io.Writer.Allocating = .init(arena);
     writeBody(&body.writer, if (explore) introspection else query, if (explore) "" else try checkVariables(arena, variables), name) catch
         return error.OutOfMemory;
-    if (kind == .subscription) return .{
-        .explore = false,
-        .http = try http.prepare(arena, .{ .url = url, .headers = headers }),
-        .subscription = body.written(),
-    };
-
-    var accept = true;
+    var accept: ?[]const u8 = null;
     var lines: http.HeaderLines = .init(headers);
     while (try lines.next()) |h| if (std.ascii.eqlIgnoreCase(h.name, "accept")) {
-        accept = false;
+        accept = h.value;
     };
+    if (kind == .subscription) {
+        const opening = try http.prepare(arena, .{ .url = url, .headers = headers });
+        const streams = std.ascii.indexOfIgnoreCase(accept orelse "", "text/event-stream") != null;
+        return .{
+            .explore = false,
+            .http = if (streams) try overHttp(arena, opening, body.written()) else opening,
+            .subscription = body.written(),
+            .streams = streams,
+        };
+    }
+
     var request: Request = .{ .explore = explore, .http = try http.prepare(arena, .{
         .method = .POST,
         .url = url,
-        .headers = if (accept)
+        .headers = if (accept == null)
             try std.mem.concat(arena, u8, &.{ headers, "\nAccept: application/graphql-response+json, application/json;q=0.9" })
         else
             headers,
@@ -178,12 +187,9 @@ fn checkVariables(arena: Allocator, text: []const u8) error{ InvalidVariables, O
 
 /// `detail` may be set to a sentence that explains a failure.
 pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request, progress: *Progress, detail: *[]const u8) !http.Response {
-    var response = if (request.subscription) |payload|
-        try subscribe(gpa, arena, io, request.http, payload, progress, detail)
-    else
-        try http.send(gpa, arena, io, request.http);
-    // What a subscription received is already in its final form.
-    if (response.status == 101) return response;
+    if (request.subscription) |payload|
+        return subscribe(gpa, arena, io, request, payload, progress, detail);
+    var response = try http.send(gpa, arena, io, request.http);
     try finish(arena, &response, request.explore);
     return response;
 }
@@ -210,70 +216,224 @@ fn finish(arena: Allocator, response: *http.Response, explore: bool) !void {
 
 // --- subscriptions --------------------------------------------------------
 
-/// https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md
-const protocol_name = "graphql-transport-ws";
+/// How to subscribe over a WebSocket. The server picks one.
+const Protocol = enum {
+    /// https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md
+    @"graphql-transport-ws",
+    /// The older one, that `subscriptions-transport-ws` gave this name.
+    /// https://github.com/apollographql/subscriptions-transport-ws/blob/master/PROTOCOL.md
+    @"graphql-ws",
+
+    /// What is offered first, and what if the server picked the wrong one.
+    const offers = [_][]const u8{ "graphql-transport-ws, graphql-ws", "graphql-ws" };
+
+    /// What the message that starts a subscription is called.
+    fn start(self: Protocol) []const u8 {
+        return switch (self) {
+            .@"graphql-transport-ws" => "subscribe",
+            .@"graphql-ws" => "start",
+        };
+    }
+};
 
 /// Collects events until the server ends the subscription, the user stops it
-/// or the limit is reached. A server that refuses gives an ordinary response.
-fn subscribe(gpa: Allocator, arena: Allocator, io: Io, request: http.Request, payload: []const u8, progress: *Progress, detail: *[]const u8) !http.Response {
-    const key = websocket.makeKey(io);
-    var upgrade = request;
-    upgrade.standard.connection = .{ .override = "Upgrade" };
-    upgrade.extra = try std.mem.concat(arena, std.http.Header, &.{ request.extra, &.{
-        .{ .name = "Upgrade", .value = "websocket" },
-        .{ .name = "Sec-WebSocket-Version", .value = "13" },
-        .{ .name = "Sec-WebSocket-Key", .value = &key },
-        .{ .name = "Sec-WebSocket-Protocol", .value = protocol_name },
-    } });
-    return http.sendWith(gpa, arena, io, upgrade, Subscription{
-        .gpa = gpa,
-        .arena = arena,
-        .io = io,
-        .request = request,
-        .payload = payload,
-        .key = &key,
-        .progress = progress,
-        .detail = detail,
-    });
+/// or the limit is reached. A server that has no WebSocket is asked again for
+/// server-sent events. One that refuses both gives an ordinary response.
+fn subscribe(gpa: Allocator, arena: Allocator, io: Io, request: Request, payload: []const u8, progress: *Progress, detail: *[]const u8) !http.Response {
+    const events: Events = .{ .arena = arena, .out = .init(arena), .progress = progress, .detail = detail };
+    if (!request.streams) {
+        const session: Subscription = .{ .gpa = gpa, .io = io, .request = request.http, .payload = payload, .events = events };
+        var response = session.open(arena, Protocol.offers[0]) catch |err| switch (err) {
+            error.WrongProtocol => try session.open(arena, Protocol.offers[1]),
+            else => |e| return e,
+        };
+        const final = switch (response.status) {
+            101 => return response,
+            // These are about more than the WebSocket.
+            300...399, 401, 403, 429, 502...504 => true,
+            // The signature does not cover another request.
+            else => http.isAwsSigned(request.http),
+        };
+        if (final) {
+            try finish(arena, &response, false);
+            return response;
+        }
+    }
+    const post = if (request.streams) request.http else try overHttp(arena, request.http, payload);
+    var response = try http.sendWith(gpa, arena, io, post, EventStream{ .gpa = gpa, .limit = post.limit, .events = events });
+    // The body is a list by now, unless the server did not send events.
+    if (progress.events.load(.monotonic) == 0) try finish(arena, &response, false);
+    return response;
 }
 
-const Subscription = struct {
-    gpa: Allocator,
+/// A subscription as an ordinary request, answered with server-sent events.
+/// https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md
+fn overHttp(arena: Allocator, request: http.Request, payload: []const u8) Allocator.Error!http.Request {
+    var post = request;
+    post.method = .POST;
+    post.body = payload;
+    // As a GET, the query would be lost.
+    post.keeps_post = true;
+    if (post.standard.content_type == .default) post.standard.content_type = .{ .override = "application/json" };
+    // Compression can hold events back.
+    if (post.standard.accept_encoding == .default) post.standard.accept_encoding = .{ .override = "identity" };
+    var extra: std.ArrayList(std.http.Header) = .empty;
+    for (request.extra) |h| if (!std.ascii.eqlIgnoreCase(h.name, "accept")) try extra.append(arena, h);
+    // Some servers compare this as a whole, so there are no alternatives.
+    try extra.append(arena, .{ .name = "Accept", .value = "text/event-stream" });
+    post.extra = extra.items;
+    return post;
+}
+
+/// What a subscription received, as a JSON list.
+const Events = struct {
     arena: Allocator,
-    io: Io,
-    request: http.Request,
-    payload: []const u8,
-    key: []const u8,
+    out: Io.Writer.Allocating,
     progress: *Progress,
     detail: *[]const u8,
 
-    pub fn run(self: Subscription, connection: *std.http.Client.Connection, handshake: http.Response) !http.Response {
-        if (!websocket.isAccepted(self.key, handshake.header("sec-websocket-accept") orelse "") or
-            !std.mem.eql(u8, handshake.header("sec-websocket-protocol") orelse "", protocol_name))
-            return self.fail("The server does not offer subscriptions over " ++ protocol_name ++ ".", .{});
+    fn fail(self: *const Events, comptime fmt: []const u8, args: anytype) error{ CallFailed, OutOfMemory } {
+        self.detail.* = try std.fmt.allocPrint(self.arena, fmt, args);
+        return error.CallFailed;
+    }
 
-        var response = handshake;
-        var socket: websocket.Socket = .{ .io = self.io, .connection = connection };
-        var events: Io.Writer.Allocating = .init(self.arena);
-        self.listen(&socket, &events, &response) catch |err| {
+    fn parse(self: *const Events, scratch: Allocator, text: []const u8) !Value {
+        return std.json.parseFromSliceLeaky(Value, scratch, text, .{ .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => |e| e,
+            else => self.fail("The server sent a message that is not valid JSON.", .{}),
+        };
+    }
+
+    fn add(self: *Events, response: *http.Response, payload: Value) !void {
+        if (list(payload, "errors").len > 0) response.failed = true;
+        try self.print("{f}", payload);
+    }
+
+    /// The error of a subscription as a whole, or a list of them.
+    fn addError(self: *Events, response: *http.Response, payload: Value) !void {
+        response.failed = true;
+        if (payload == .array) try self.print("{{\"errors\":{f}}}", payload) else try self.print("{{\"errors\":[{f}]}}", payload);
+    }
+
+    fn print(self: *Events, comptime fmt: []const u8, payload: Value) !void {
+        const out = &self.out.writer;
+        out.writeAll(if (self.out.written().len == 0) "[" else ",") catch return error.OutOfMemory;
+        out.print(fmt, .{std.json.fmt(payload, .{})}) catch return error.OutOfMemory;
+        _ = self.progress.events.fetchAdd(1, .release);
+    }
+
+    /// Puts the events in the response. `result` is how listening ended.
+    fn conclude(self: *Events, response: *http.Response, result: anyerror!void) !void {
+        if (result) {
+            if (response.failed) response.reason = "with errors";
+        } else |err| {
             if (err == error.OutOfMemory or self.progress.events.load(.monotonic) == 0) return err;
             // What arrived before the connection was lost is still worth showing.
             if (!self.progress.keep.load(.acquire)) {
                 response.failed = true;
                 response.reason = if (self.detail.*.len > 0) self.detail.* else "connection lost";
             }
-        };
-        events.writer.writeAll(if (events.written().len == 0) "[]" else "]") catch return error.OutOfMemory;
-        response.body = events.written();
+        }
+        self.out.writer.writeAll(if (self.out.written().len == 0) "[]" else "]") catch return error.OutOfMemory;
+        response.body = self.out.written();
+    }
+};
+
+/// Listens to server-sent events.
+/// https://html.spec.whatwg.org/multipage/server-sent-events.html
+const EventStream = struct {
+    gpa: Allocator,
+    limit: usize,
+    events: Events,
+
+    pub fn stream(self: EventStream, in: *Io.Reader, head: http.Response) !http.Response {
+        var events = self.events;
+        var response = head;
+        try events.conclude(&response, self.listen(in, &events, &response));
         return response;
     }
 
-    fn fail(self: Subscription, comptime fmt: []const u8, args: anytype) error{ CallFailed, OutOfMemory } {
-        self.detail.* = try std.fmt.allocPrint(self.arena, fmt, args);
-        return error.CallFailed;
+    fn listen(self: EventStream, in: *Io.Reader, events: *Events, response: *http.Response) !void {
+        var scratch: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch.deinit();
+        while (true) {
+            _ = scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
+            const arena = scratch.allocator();
+            var name: []const u8 = "";
+            var data: std.ArrayList(u8) = .empty;
+            while (true) {
+                const room = self.limit -| events.out.written().len -| data.items.len;
+                var text: Io.Writer.Allocating = .init(arena);
+                _ = in.streamDelimiterLimit(&text.writer, '\n', .limited(room + 1)) catch |err| switch (err) {
+                    error.StreamTooLong => {
+                        response.truncated = true;
+                        return;
+                    },
+                    error.WriteFailed => return error.OutOfMemory,
+                    error.ReadFailed => |e| return e,
+                };
+                // Without a line break this was the end. An event that was not
+                // finished does not count.
+                if (in.bufferedLen() == 0) return;
+                in.toss(1);
+                const line = std.mem.trimEnd(u8, text.written(), "\r");
+                if (line.len == 0) break;
+                const colon = std.mem.indexOfScalar(u8, line, ':') orelse line.len;
+                var value = line[@min(colon + 1, line.len)..];
+                if (std.mem.startsWith(u8, value, " ")) value = value[1..];
+                if (std.mem.eql(u8, line[0..colon], "event")) {
+                    name = value;
+                } else if (std.mem.eql(u8, line[0..colon], "data")) {
+                    if (data.items.len > 0) try data.append(arena, '\n');
+                    try data.appendSlice(arena, value);
+                }
+            }
+            // Servers that do not name their events send only results.
+            const kind = if (name.len == 0) .message else std.meta.stringToEnum(enum { message, next, @"error", complete }, name) orelse continue;
+            if (kind == .complete) return;
+            if (data.items.len == 0) continue;
+            const payload = try events.parse(arena, data.items);
+            if (kind == .@"error") try events.addError(response, payload) else try events.add(response, payload);
+        }
+    }
+};
+
+/// Listens to a WebSocket.
+const Subscription = struct {
+    gpa: Allocator,
+    io: Io,
+    request: http.Request,
+    payload: []const u8,
+    key: [24]u8 = undefined,
+    events: Events,
+
+    fn open(self: Subscription, arena: Allocator, protocols: []const u8) !http.Response {
+        var session = self;
+        session.key = websocket.makeKey(self.io);
+        var upgrade = self.request;
+        upgrade.standard.connection = .{ .override = "Upgrade" };
+        upgrade.extra = try std.mem.concat(arena, std.http.Header, &.{ self.request.extra, &.{
+            .{ .name = "Upgrade", .value = "websocket" },
+            .{ .name = "Sec-WebSocket-Version", .value = "13" },
+            .{ .name = "Sec-WebSocket-Key", .value = &session.key },
+            .{ .name = "Sec-WebSocket-Protocol", .value = protocols },
+        } });
+        return http.sendWith(self.gpa, arena, self.io, upgrade, session);
     }
 
-    fn listen(self: Subscription, socket: *websocket.Socket, events: *Io.Writer.Allocating, response: *http.Response) !void {
+    pub fn run(self: Subscription, connection: *std.http.Client.Connection, handshake: http.Response) !http.Response {
+        const picked = std.meta.stringToEnum(Protocol, handshake.header("sec-websocket-protocol") orelse "");
+        if (picked == null or !websocket.isAccepted(&self.key, handshake.header("sec-websocket-accept") orelse ""))
+            return self.events.fail("The server does not offer subscriptions over graphql-transport-ws or graphql-ws.", .{});
+
+        var events = self.events;
+        var response = handshake;
+        var socket: websocket.Socket = .{ .io = self.io, .connection = connection };
+        try events.conclude(&response, self.listen(&socket, picked.?, &events, &response));
+        return response;
+    }
+
+    fn listen(self: Subscription, socket: *websocket.Socket, protocol: Protocol, events: *Events, response: *http.Response) !void {
         var scratch: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch.deinit();
         try socket.send(try self.greeting(scratch.allocator()));
@@ -281,46 +441,40 @@ const Subscription = struct {
         while (true) {
             _ = scratch.reset(.{ .retain_with_limit = 1024 * 1024 });
             const arena = scratch.allocator();
-            const text = socket.receive(arena, self.request.limit -| events.written().len) catch |err| switch (err) {
+            const text = socket.receive(arena, self.request.limit -| events.out.written().len) catch |err| switch (err) {
                 error.StreamTooLong => {
                     response.truncated = true;
                     return;
                 },
                 error.EndOfStream => return error.HttpConnectionClosing,
                 else => |e| return e,
-            } orelse return self.fail("The server closed the subscription: {d} {s}", .{ socket.close_code orelse 1005, socket.close_reason });
-            const message = std.json.parseFromSliceLeaky(Value, arena, text, .{ .parse_numbers = false }) catch |err| switch (err) {
-                error.OutOfMemory => |e| return e,
-                else => return self.fail("The server sent a message that is not valid JSON.", .{}),
+            } orelse {
+                const code = socket.close_code orelse 1005;
+                // Many servers agree to the first protocol that is offered,
+                // and only then find out that they speak the other one.
+                if (!subscribed and protocol == .@"graphql-transport-ws" and (code == 1002 or code == 4406)) return error.WrongProtocol;
+                return events.fail("The server closed the subscription: {d} {s}", .{ code, socket.close_reason });
             };
+            const message = try events.parse(arena, text);
             const payload = get(message, "payload");
-            switch (std.meta.stringToEnum(enum { connection_ack, ping, next, @"error", complete }, string(message, "type")) orelse continue) {
+            // `next` and `data` are the same in the two protocols. The older
+            // one also sends `ka` to keep the connection, which is ignored.
+            switch (std.meta.stringToEnum(enum { connection_ack, connection_error, ping, next, data, @"error", complete }, string(message, "type")) orelse continue) {
                 .connection_ack => if (!subscribed) {
                     subscribed = true;
-                    try socket.send(try std.fmt.allocPrint(arena, "{{\"id\":\"1\",\"type\":\"subscribe\",\"payload\":{s}}}", .{self.payload}));
+                    try socket.send(try std.fmt.allocPrint(arena, "{{\"id\":\"1\",\"type\":\"{s}\",\"payload\":{s}}}", .{ protocol.start(), self.payload }));
                 },
+                .connection_error => return events.fail("The server refused the subscription: {f}", .{std.json.fmt(payload, .{})}),
                 .ping => try socket.send("{\"type\":\"pong\"}"),
-                .next => {
-                    if (list(payload, "errors").len > 0) response.failed = true;
-                    try self.add(events, "{f}", payload);
-                },
+                .next, .data => try events.add(response, payload),
                 .@"error" => {
-                    response.failed = true;
-                    try self.add(events, "{{\"errors\":{f}}}", payload);
+                    try events.addError(response, payload);
                     break;
                 },
                 .complete => break,
             }
         }
-        if (response.failed) response.reason = "with errors";
         socket.close() catch {};
-    }
-
-    fn add(self: Subscription, events: *Io.Writer.Allocating, comptime fmt: []const u8, payload: Value) !void {
-        const out = &events.writer;
-        out.writeAll(if (events.written().len == 0) "[" else ",") catch return error.OutOfMemory;
-        out.print(fmt, .{std.json.fmt(payload, .{})}) catch return error.OutOfMemory;
-        _ = self.progress.events.fetchAdd(1, .release);
     }
 
     /// Browsers cannot set headers here, so many servers look for credentials
@@ -581,9 +735,11 @@ test "a redirect sends the query again" {
 pub const TestSocketServer = struct {
     server: Io.net.Server,
     future: Io.Future(void) = undefined,
-    protocol: []const u8 = protocol_name,
+    protocol: []const u8 = "graphql-transport-ws",
     /// Sent once the client has subscribed.
     messages: []const []const u8,
+    /// Agrees to the wrong protocol at first, as older servers do.
+    confused: bool = false,
     /// Whether to wait for the client after that, or hang up.
     stay: bool = false,
     received: [2][512]u8 = undefined,
@@ -606,6 +762,9 @@ pub const TestSocketServer = struct {
 
     fn serve(self: *TestSocketServer) void {
         self.exchange() catch {};
+        if (!self.confused) return;
+        self.confused = false;
+        self.exchange() catch {};
     }
 
     fn exchange(self: *TestSocketServer) !void {
@@ -620,10 +779,16 @@ pub const TestSocketServer = struct {
         var request = try server.receiveHead();
         var socket = try request.respondWebSocket(.{
             .key = request.upgradeRequested().websocket.?,
-            .extra_headers = &.{.{ .name = "Sec-WebSocket-Protocol", .value = self.protocol }},
+            .extra_headers = &.{.{ .name = "Sec-WebSocket-Protocol", .value = if (self.confused) "graphql-transport-ws" else self.protocol }},
         });
         try socket.flush();
         try self.remember(0, (try socket.readSmallMessage()).data);
+        if (self.confused) {
+            try socket.writeMessage("\x03\xea", .connection_close); // 1002
+            try stream.shutdown(io, .send);
+            _ = try reader.interface.discardRemaining();
+            return;
+        }
         try socket.writeMessage("are you there", .ping);
         try socket.writeMessage("{\"type\":\"connection_ack\"}", .text);
         while (true) {
@@ -731,17 +896,108 @@ test "a server that refuses a subscription is shown as it answered" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var server: http.TestServer = undefined;
-    try server.start("HTTP/1.1 400 Bad Request\r\nContent-Length: 4\r\n\r\nnope");
+    try server.start("HTTP/1.1 403 Forbidden\r\nContent-Length: 4\r\n\r\nnope");
     defer server.stop();
     var url_buffer: [64]u8 = undefined;
     const request = try prepare(arena.allocator(), server.url(&url_buffer), "", "subscription { n }", "", "");
     var progress: Progress = .{};
     var detail: []const u8 = "";
     const r = try send(testing.allocator, arena.allocator(), testing.io, request, &progress, &detail);
-    try testing.expectEqual(400, r.status);
+    try testing.expectEqual(403, r.status);
     try testing.expectEqualStrings("nope", r.body);
     const got = try std.ascii.allocLowerString(arena.allocator(), server.request());
     try testing.expectEqual(1, std.mem.count(u8, got, "\r\nconnection: upgrade\r\n"));
+}
+
+test "the older protocol has other names for the same" {
+    const Case = struct { []const []const u8, []const u8, []const u8 };
+    const event = "{\"type\":\"data\",\"id\":\"1\",\"payload\":{\"data\":1}}";
+    for ([_]Case{
+        .{ &.{ "{\"type\":\"ka\"}", event, "{\"type\":\"complete\",\"id\":\"1\"}" }, "[{\"data\":1}]", "Switching Protocols" },
+        .{ &.{ event, "{\"type\":\"error\",\"id\":\"1\",\"payload\":{\"message\":\"no\"}}" }, "[{\"data\":1},{\"errors\":[{\"message\":\"no\"}]}]", "with errors" },
+        .{ &.{ event, "{\"type\":\"connection_error\",\"payload\":{\"message\":\"no\"}}" }, "[{\"data\":1}]", "The server refused the subscription: {\"message\":\"no\"}" },
+    }) |case| for ([_]bool{ false, true }) |confused| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var server: TestSocketServer = undefined;
+        try server.start(case[0]);
+        server.protocol = "graphql-ws";
+        server.confused = confused;
+        defer server.stop();
+        var detail: []const u8 = "";
+        const r = try testSubscribe(arena.allocator(), &server, http.max_body, &detail);
+        try testing.expectEqualStrings(case[1], r.body);
+        try testing.expectEqualStrings(case[2], r.reason);
+        try testing.expect(std.mem.startsWith(u8, server.received[1][0..server.received_len[1]], "{\"id\":\"1\",\"type\":\"start\","));
+    };
+}
+
+/// Subscribes to a server that answers the WebSocket with `refusal`, if it is
+/// not empty, and then sends `events`.
+fn testStream(arena: Allocator, server: *http.TestServer, refusal: []const u8, events: []const u8, limit: usize) !http.Response {
+    const reply = try std.fmt.allocPrint(arena, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: {d}\r\n\r\n{s}", .{ events.len, events });
+    try server.start(if (refusal.len > 0) refusal else reply);
+    defer server.stop();
+    if (refusal.len > 0) server.second = reply;
+    var url_buffer: [64]u8 = undefined;
+    var request = try prepare(arena, server.url(&url_buffer), if (refusal.len > 0) "X-Id: 7\nAccept: a/b" else "accept: text/event-stream", "subscription { n }", "", "");
+    request.http.limit = limit;
+    var progress: Progress = .{};
+    var detail: []const u8 = "";
+    const r = try send(testing.allocator, arena, testing.io, request, &progress, &detail);
+    const got = try std.ascii.allocLowerString(arena, server.request());
+    try testing.expect(std.mem.startsWith(u8, got, "post /x "));
+    try testing.expectEqual(1, std.mem.count(u8, got, "\r\naccept: "));
+    try testing.expect(std.mem.indexOf(u8, got, "\r\naccept: text/event-stream\r\n") != null);
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n{\"query\":\"subscription { n }\"}"));
+    return r;
+}
+
+test "a server without a WebSocket is asked for server-sent events" {
+    const refusal = "HTTP/1.1 400 Bad Request\r\nContent-Length: 4\r\n\r\nnope";
+    const long = "event: next\ndata: \"" ++ "x" ** 70_000 ++ "\"\n\n";
+    const Case = struct { []const u8, []const u8, bool };
+    for ([_]Case{
+        .{ ": hi\n\nevent: next\ndata: {\"data\":1}\n\nevent:next\r\nid: 4\r\ndata:{\"data\":\r\ndata:2}\r\n\r\nevent: complete\n\nevent: next\ndata: 3\n\n", "[{\"data\":1},{\"data\":2}]", false },
+        // Without names, an end or a last line break.
+        .{ "data: {\"data\":1}\n\nevent: other\ndata: ?\n\ndata: {\"data\":2}\n", "[{\"data\":1}]", false },
+        .{ "event: next\ndata: {\"errors\":[{}]}\n\n", "[{\"errors\":[{}]}]", true },
+        .{ "event: error\ndata: {\"message\":\"no\"}\n\n", "[{\"errors\":[{\"message\":\"no\"}]}]", true },
+        .{ "data: 1\n\ndata: {oops\n\n", "[1]", true },
+        .{ "event: complete\n\n", "[]", false },
+        .{ long, "[\"" ++ "x" ** 70_000 ++ "\"]", false },
+    }) |case| for ([_][]const u8{ refusal, "" }) |first| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var server: http.TestServer = undefined;
+        const r = try testStream(arena.allocator(), &server, first, case[0], http.max_body);
+        try testing.expectEqual(200, r.status);
+        try testing.expectEqualStrings(case[1], r.body);
+        try testing.expectEqual(case[2], r.failed);
+        try testing.expect(!r.truncated);
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var server: http.TestServer = undefined;
+    const r = try testStream(arena.allocator(), &server, refusal, "data: 1\n\n" ** 50, 40);
+    try testing.expect(r.truncated and !r.failed);
+    try testing.expect(r.body.len <= 45 and try std.json.validate(arena.allocator(), r.body));
+}
+
+test "a server without any subscriptions is shown as it answered the query" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var server: http.TestServer = undefined;
+    try server.start("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    defer server.stop();
+    server.second = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\n\r\n{\"errors\":[{}]}";
+    var url_buffer: [64]u8 = undefined;
+    const request = try prepare(arena.allocator(), server.url(&url_buffer), "", "subscription { n }", "", "");
+    var progress: Progress = .{};
+    var detail: []const u8 = "";
+    const r = try send(testing.allocator, arena.allocator(), testing.io, request, &progress, &detail);
+    try testing.expect(r.failed);
+    try testing.expectEqualStrings("{\"errors\":[{}]}", r.body);
 }
 
 fn finished(arena: Allocator, body: []const u8, explore: bool) !http.Response {

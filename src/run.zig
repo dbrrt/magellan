@@ -34,11 +34,14 @@ pub fn one(gpa: Allocator, io: Io, out: *Io.Writer, log: *Io.Writer, draft: requ
     const succeeded = try report(log, draft, job);
     const response = job.outcome catch return false;
     if (readable) {
-        try out.print("{s}\n", .{try display.body(job.arena.allocator(), response)});
-    } else {
-        try out.writeAll(response.body);
-        if (response.truncated) try log.print("      The body was cut off after {d} MiB.\n", .{http.max_body / (1024 * 1024)});
-    }
+        for (0..display.partCount(response)) |i| {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            try out.writeAll(try display.part(arena.allocator(), response, i));
+        }
+        try out.writeAll("\n");
+    } else try out.writeAll(response.body);
+    if (response.truncated) try log.print("      The body was cut off after {Bi:.1}. Raise that with --max-body.\n", .{response.body.len});
     try out.flush();
     try log.flush();
     // Half a body must not pass for a whole one in a script.

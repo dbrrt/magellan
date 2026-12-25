@@ -13,6 +13,8 @@ pub const Item = struct {
     label: []const u8,
     /// What is written, if that is more than the label.
     insert: ?[]const u8 = null,
+    /// How far before the end of what is written the cursor goes.
+    back: usize = 0,
     /// Usually its type.
     detail: []const u8 = "",
     description: []const u8 = "",
@@ -90,7 +92,11 @@ pub fn complete(arena: Allocator, schema: *const Schema, text: []const u8, curso
     }
 
     var list: List = .{ .arena = arena, .schema = schema, .text = text };
+    // Fields need no `query {` around them if they are all there is.
+    const alone = std.mem.eql(u8, std.mem.trim(u8, text, " \t\r\n"), word);
+    if (alone and word.len == 0) try list.rootFields();
     try list.fill(walk.top().*);
+    if (alone and word.len > 0) try list.rootFields();
     return .{ .from = from, .items = try match(arena, list.items.items, word) };
 }
 
@@ -321,6 +327,19 @@ const List = struct {
             try self.add(.{ .label = name, .detail = try self.show(f.type.*), .description = f.description });
     }
 
+    /// The fields of a query that is not started yet, with the braces.
+    fn rootFields(self: *List) Allocator.Error!void {
+        const on = self.schema.query orelse return;
+        for (on.fields) |f| try self.add(.{
+            .label = f.name,
+            .insert = try std.fmt.allocPrint(self.arena, "{{\n  {s}\n}}", .{f.name}),
+            .back = "\n}".len,
+            .detail = try self.show(f.type.*),
+            .description = f.description,
+            .deprecated = f.deprecated != null,
+        });
+    }
+
     fn addType(self: *List, t: *const schemas.Type) Allocator.Error!void {
         if (std.mem.startsWith(u8, t.name, "__")) return;
         try self.add(.{ .label = t.name, .detail = switch (t.kind) {
@@ -432,7 +451,12 @@ fn expectItems(marked: []const u8, expected: []const u8) !void {
 
 test "suggestions depend on the place" {
     for ([_][2][]const u8{
-        .{ "|", "query mutation fragment" },
+        .{ "|", "user users search query mutation fragment" },
+        .{ " \n|\n", "user users search query mutation fragment" },
+        .{ "us|", "user users" },
+        .{ "que|", "query" },
+        .{ "query Q { search { id } } |", "query mutation fragment" },
+        .{ "| query Q { search { id } }", "query mutation fragment" },
         .{ "query Q { search { id } } mu|", "mutation" },
         .{ "query |", "" },
         .{ "{ |", "user users search __typename __schema __type" },

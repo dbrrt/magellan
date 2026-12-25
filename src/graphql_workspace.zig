@@ -37,6 +37,9 @@ pub const Workspace = struct {
 
     popup_arena: std.heap.ArenaAllocator,
     popup: ?Popup = null,
+    /// Where the suggestions were drawn, without the border, and the first one.
+    popup_area: Rect = .{},
+    popup_first: usize = 0,
 
     check_arena: std.heap.ArenaAllocator,
     problems: []const query.Problem = &.{},
@@ -197,6 +200,10 @@ pub const Workspace = struct {
 
     /// Edits the query. Returns whether the key was used.
     pub fn queryKey(self: *Workspace, editor: *zui.TextArea, key: zui.Key) !bool {
+        if (key.matches(' ', .{ .ctrl = true })) {
+            try self.suggest(editor, true);
+            return true;
+        }
         if (self.popup) |*popup| {
             const last = popup.items.len - 1;
             const down = key.is(.down) or key.matches('n', .{ .ctrl = true });
@@ -213,17 +220,7 @@ pub const Workspace = struct {
                 return true;
             }
             if ((key.is(.tab) and !key.mods.shift) or (key.is(.enter) and popup.chosen)) {
-                const from = popup.from;
-                const text = popup.items[popup.selected].text();
-                // The cursor can be in the middle of a word, which goes as a whole.
-                var end = editor.cursor;
-                while (end < editor.text().len and query.isNamePart(editor.text()[end])) end += 1;
-                // An argument that has its colon already keeps that one.
-                const rest = std.mem.trimStart(u8, editor.text()[end..], " ");
-                const new = if (std.mem.startsWith(u8, rest, ":")) std.mem.trimEnd(u8, text, ": ") else text;
-                try editor.value.replaceRange(editor.allocator, from, end - from, new);
-                editor.cursor = from + new.len;
-                self.closePopup();
+                try self.accept(editor);
                 return true;
             }
         } else if (key.matches('n', .{ .ctrl = true })) {
@@ -238,6 +235,31 @@ pub const Workspace = struct {
         };
         const shrinks = open and key.is(.backspace) and editor.cursor > 0 and query.isNamePart(editor.text()[editor.cursor - 1]);
         if (starts or shrinks) try self.suggest(editor, false) else self.closePopup();
+        return true;
+    }
+
+    /// Writes the selected suggestion.
+    fn accept(self: *Workspace, editor: *zui.TextArea) !void {
+        const popup = self.popup orelse return;
+        const item = popup.items[popup.selected];
+        const from = popup.from;
+        // The cursor can be in the middle of a word, which goes as a whole.
+        var end = editor.cursor;
+        while (end < editor.text().len and query.isNamePart(editor.text()[end])) end += 1;
+        // An argument that has its colon already keeps that one.
+        const rest = std.mem.trimStart(u8, editor.text()[end..], " ");
+        const new = if (std.mem.startsWith(u8, rest, ":")) std.mem.trimEnd(u8, item.text(), ": ") else item.text();
+        try editor.value.replaceRange(editor.allocator, from, end - from, new);
+        editor.cursor = from + new.len - item.back;
+        self.closePopup();
+    }
+
+    /// Takes the suggestion that is clicked. Returns whether there is one.
+    pub fn clickPopup(self: *Workspace, editor: *zui.TextArea, at: zui.Position) !bool {
+        const popup = if (self.popup) |*p| p else return false;
+        if (!self.popup_area.contains(at)) return false;
+        popup.selected = self.popup_first + (at.y - self.popup_area.y);
+        try self.accept(editor);
         return true;
     }
 
@@ -327,7 +349,8 @@ pub const Workspace = struct {
 
     /// Draws the suggestions below the word they are for, or above it if there
     /// is more room. `area` is where the query is.
-    pub fn viewPopup(self: *const Workspace, editor: *const zui.TextArea, area: Rect, screen: Rect, buf: *zui.Buffer) void {
+    pub fn viewPopup(self: *Workspace, editor: *const zui.TextArea, area: Rect, screen: Rect, buf: *zui.Buffer) void {
+        self.popup_area = .{};
         const popup = self.popup orelse return;
         const at = editor.cursorPosition(area) orelse return;
         const below = screen.bottom() -| (at.y + 1);
@@ -358,6 +381,8 @@ pub const Workspace = struct {
         const block: zui.Block = .{ .style = theme.border_focused };
         block.render(box, buf);
         const inner = block.innerArea(box);
+        self.popup_area = .init(inner.x, inner.y, inner.width, count);
+        self.popup_first = first;
         for (shown, 0..) |i, n| {
             const y = inner.y + @as(u16, @intCast(n));
             const selected = first + n == popup.selected;

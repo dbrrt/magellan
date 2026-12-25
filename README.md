@@ -45,6 +45,8 @@ magellan import path/to/collection        # Copy a Bruno collection
 magellan --help
 ```
 
+Click a field or a pane to go to it, and scroll with the wheel. Most terminals select text while you hold `shift`.
+
 Each view lists its keys on screen. These are the ones to start with:
 
 | Key | Action |
@@ -60,7 +62,7 @@ Each view lists its keys on screen. These are the ones to start with:
 | `:` | Run a command, such as `:collections` or `:quit`. `tab` completes |
 | `esc` | Go back. From the requests, this shows the collections |
 
-In the response view, `h` switches between body and headers, `w` saves the body to a file and `f` follows a redirect.
+In the response view, `h` switches between body and headers, `w` saves the body to a file and `f` follows a redirect. `[` and `]` go to earlier responses and back, and `p` and `shift-p` through the parts of a long body.
 
 ## Collections
 
@@ -68,7 +70,7 @@ Collections are saved as you go, one JSON file each, in `$XDG_DATA_HOME/magellan
 
 * Headers and credentials are saved as you typed them, so check a file before you share it. Variables keep tokens out of it.
 * A file that changed outside Magellan is never overwritten. Restart to load it.
-* The last response to each request is saved when you quit, in `magellan/responses`.
+* The last responses to each request are saved as they arrive, in `magellan/responses`.
 
 Only your user can read these files, but nothing is encrypted.
 
@@ -117,7 +119,7 @@ A URL without a scheme uses https, or http on localhost. Headers go one per line
 
 Pick `GRAPHQL` as the method. On a screen of at least 100 columns, the query, its variables and the response are shown together, as in GraphiQL. `ctrl-r` sends without leaving the query, and `ctrl-x` cancels.
 
-* **Suggestions** appear as you type fields, arguments, values, types and variables. `tab` takes one, the arrow keys choose another, and `ctrl-n` asks for them anywhere.
+* **Suggestions** appear as you type fields, arguments, values, types and variables. `tab` takes one, the arrow keys choose another, and `ctrl-space` or `ctrl-n` asks for them anywhere. In an empty query that includes the fields, and picking one adds the braces.
 * **Mistakes** are underlined before you send, with the reason below the query. They never keep you from sending.
 * **Docs** open with `ctrl-g`, on the field at the cursor. `enter` goes into a field or type, `esc` goes back and `/` searches. `i` writes the selected field into the query, with the arguments it needs.
 
@@ -126,7 +128,8 @@ All three use the server's schema. Magellan asks for it when you enter the query
 * Leave the query empty to see the whole schema as text.
 * If the query holds several operations, name the one to send in the operation field.
 * A response with errors is shown in red, even when its status is 200.
-* A subscription runs until the server ends it or you stop it, and then shows its events. Its headers are also sent in the first message, where many servers look for credentials.
+* A subscription runs until the server ends it or you stop it, and then shows its events. It uses a WebSocket, with the `graphql-transport-ws` protocol or the older `subscriptions-transport-ws`. A server without one is asked for server-sent events, and an `Accept: text/event-stream` header asks for them right away.
+* Over a WebSocket, the headers are also sent in the first message, where many servers look for credentials.
 
 ### gRPC
 
@@ -136,11 +139,11 @@ Pick `GRPC` as the method, and write the address as `host:port/package.Service/M
 * Message types come from the server's [reflection](https://grpc.io/docs/guides/reflection/). Without it, enter the path of a `.proto` file. Imports are looked up in its folder and every folder above.
 * Start the address with `http://` for a server without TLS, unless it is on localhost.
 * A streamed response is shown once it is complete. If it never ends, set a `grpc-timeout` header, such as `5S`, to see what arrived in that time.
-* To compress what you send, set a `grpc-encoding` header to `gzip` or `deflate`.
+* To compress what you send, set a `grpc-encoding` header to `gzip`, `deflate` or `snappy`.
 
 ## Known Issues
 
-* Only the last response of a request is kept, up to 8 MiB each and 64 MiB per collection. If Magellan is killed instead of quit, the responses since the last start are lost.
-* Subscriptions need a server that speaks `graphql-transport-ws` over WebSocket. The older `subscriptions-transport-ws` and server-sent events are not supported.
-* gRPC messages can be compressed with gzip and deflate only.
-* A response body is cut off after 256 MiB, and the response view shows the first 8 MiB of it.
+* A request keeps its last 10 responses, up to 8 MiB each and 64 MiB per collection. If Magellan is killed instead of quit, those of the last few seconds are lost.
+* gRPC messages can be received with zstd, but not sent with it.
+* Responses are held in memory. A body is cut off after 256 MiB, unless you start Magellan with a higher `--max-body`, in MiB.
+* A body over 8 MiB is shown in parts and not indented.

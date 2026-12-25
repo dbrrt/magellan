@@ -9,7 +9,7 @@ const Client = std.http.Client;
 pub const Method = std.http.Method;
 
 /// Bodies are held in memory, so a server that never stops is cut off here.
-/// Less than this is displayed, see display.zig.
+/// This is only the default, see `Request.limit`.
 pub const max_body = 256 * 1024 * 1024;
 
 /// An HTTP request as typed, unvalidated.
@@ -276,7 +276,7 @@ fn portOf(uri: std.Uri) u16 {
     return uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else 80;
 }
 
-fn isAwsSigned(request: Request) bool {
+pub fn isAwsSigned(request: Request) bool {
     return switch (request.standard.authorization) {
         .override => |value| std.mem.startsWith(u8, value, "AWS4-"),
         else => false,
@@ -299,8 +299,10 @@ pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request) !Respons
     return sendWith(gpa, arena, io, request, {});
 }
 
-/// Like `send`, but if the server agrees to switch protocols, the connection
-/// and the response so far go to `session.run`, which finishes the response.
+/// Like `send`, but what lasts goes to a session, if there is one, together
+/// with the response so far. It finishes the response. If the server agrees to
+/// switch protocols, `session.run` gets the connection. If it answers with
+/// server-sent events, `session.stream` gets the body.
 pub fn sendWith(gpa: Allocator, arena: Allocator, io: Io, request: Request, session: anytype) !Response {
     const started: Io.Timestamp = .now(io, .awake);
 
@@ -340,7 +342,7 @@ pub fn sendWith(gpa: Allocator, arena: Allocator, io: Io, request: Request, sess
         try req.connection.?.flush();
     }
 
-    var response = try req.receiveHead(&.{});
+    var response = try receiveHead(arena, &req);
 
     // The head points into the connection buffer, which the body overwrites.
     const reason = try arena.dupe(u8, response.head.reason);
@@ -354,18 +356,19 @@ pub fn sendWith(gpa: Allocator, arena: Allocator, io: Io, request: Request, sess
     }
 
     const status = response.head.status;
-    if (@TypeOf(session) != void and status == .switching_protocols) {
-        var switched = try session.run(req.connection.?, Response{
-            .status = @intFromEnum(status),
-            .reason = reason,
-            .headers = headers.items,
-            .body = "",
-            .truncated = false,
-            .elapsed_ms = 0,
-        });
+    const head: Response = .{
+        .status = @intFromEnum(status),
+        .reason = reason,
+        .headers = headers.items,
+        .body = "",
+        .truncated = false,
+        .elapsed_ms = 0,
+    };
+    if (comptime hasMethod(@TypeOf(session), "run")) if (status == .switching_protocols) {
+        var switched = try session.run(req.connection.?, head);
         switched.elapsed_ms = started.untilNow(io, .awake).toMilliseconds();
         return switched;
-    }
+    };
     const has_body = request.method.responseHasBody() and
         status != .no_content and status != .not_modified;
 
@@ -388,6 +391,12 @@ pub fn sendWith(gpa: Allocator, arena: Allocator, io: Io, request: Request, sess
         var transfer_buffer: [4096]u8 = undefined;
         var decompress: std.http.Decompress = undefined;
         const reader = response.readerDecompressing(&transfer_buffer, &decompress, window_buffer);
+        if (comptime hasMethod(@TypeOf(session), "stream")) if (status.class() == .success and isEventStream(head)) {
+            var streamed = session.stream(reader, head) catch |err|
+                return if (err == error.ReadFailed) response.bodyErr() orelse err else err;
+            streamed.elapsed_ms = started.untilNow(io, .awake).toMilliseconds();
+            return streamed;
+        };
         // Read one byte past the limit to tell "exactly full" from "too long".
         while (out.written().len <= request.limit) {
             const room = request.limit + 1 - out.written().len;
@@ -412,6 +421,44 @@ pub fn sendWith(gpa: Allocator, arena: Allocator, io: Io, request: Request, sess
         .truncated = truncated,
         .elapsed_ms = started.untilNow(io, .awake).toMilliseconds(),
     };
+}
+
+/// Does what `req.receiveHead` does here, but gets along with a
+/// `Content-Encoding: none`. That is no real encoding, but some servers say it
+/// for a body that is not compressed, and `std` refuses the whole response.
+fn receiveHead(arena: Allocator, req: *Client.Request) !Client.Response {
+    while (true) {
+        const bytes = try req.reader.receiveHead();
+        // Only the copy is changed, so the header is still shown.
+        const copy = try arena.dupe(u8, bytes);
+        var at: usize = 0;
+        while (std.mem.indexOfPos(u8, copy, at, "\r\n")) |end| : (at = end + 2) {
+            const line = copy[at..end];
+            const name = "content-encoding";
+            if (!std.ascii.startsWithIgnoreCase(line, name ++ ":")) continue;
+            const value = std.mem.trim(u8, line[name.len + 1 ..], " \t");
+            if (std.ascii.eqlIgnoreCase(value, "none")) line[0] = '-';
+        }
+        var head = Client.Response.Head.parse(copy) catch return error.HttpHeadersInvalid;
+        head.bytes = bytes;
+        if (head.status == .@"continue" and req.handle_continue) continue;
+
+        const bodiless = req.method == .HEAD or head.status.class() == .informational or
+            head.status == .no_content or head.status == .not_modified;
+        if (!bodiless and !req.accept_encoding[@intFromEnum(head.content_encoding)])
+            return error.HttpContentEncodingUnsupported;
+        req.response_transfer_encoding = head.transfer_encoding;
+        req.response_content_length = head.content_length;
+        return .{ .request = req, .head = head };
+    }
+}
+
+fn hasMethod(comptime Session: type, comptime name: []const u8) bool {
+    return Session != void and @hasDecl(Session, name);
+}
+
+fn isEventStream(response: Response) bool {
+    return std.ascii.startsWithIgnoreCase(response.header("content-type") orelse "", "text/event-stream");
 }
 
 const testing = std.testing;
@@ -485,6 +532,8 @@ pub const TestServer = struct {
     server: Io.net.Server,
     future: Io.Future(void) = undefined,
     reply: []const u8,
+    /// Answers a second client, if set after `start` and before the first one.
+    second: []const u8 = "",
     received: [4096]u8 = undefined,
     received_len: usize = 0,
 
@@ -499,7 +548,7 @@ pub const TestServer = struct {
         self.server.deinit(testing.io);
     }
 
-    /// Waits for the exchange to finish and returns the raw request.
+    /// Waits for the exchanges to finish and returns the last raw request.
     pub fn request(self: *TestServer) []const u8 {
         self.future.await(testing.io);
         return self.received[0..self.received_len];
@@ -510,11 +559,13 @@ pub const TestServer = struct {
     }
 
     fn serve(self: *TestServer) void {
-        self.exchange() catch {};
+        self.exchange(self.reply) catch {};
+        if (self.second.len > 0) self.exchange(self.second) catch {};
     }
 
-    fn exchange(self: *TestServer) !void {
+    fn exchange(self: *TestServer, reply: []const u8) !void {
         const io = testing.io;
+        self.received_len = 0;
         const stream = try self.server.accept(io);
         defer stream.close(io);
         var read_buffer: [4096]u8 = undefined;
@@ -533,9 +584,9 @@ pub const TestServer = struct {
             self.received_len += 1;
         }
         // An empty reply stands for a server that never answers.
-        if (self.reply.len == 0) return io.sleep(.fromMilliseconds(60_000), .awake);
+        if (reply.len == 0) return io.sleep(.fromMilliseconds(60_000), .awake);
         var writer = stream.writer(io, &.{});
-        try writer.interface.writeAll(self.reply);
+        try writer.interface.writeAll(reply);
         try writer.interface.flush();
     }
 };
@@ -710,6 +761,17 @@ test "a gzip body is unpacked" {
     defer server.stop();
     const r = try exchange(&arena, &server, .{ .url = "" });
     try testing.expectEqualStrings("{\"zip\":true}", r.body);
+}
+
+test "an encoding of none is none" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var server: TestServer = undefined;
+    try server.start("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Encoding: none\r\nContent-Length: 2\r\n\r\nok");
+    defer server.stop();
+    const r = try exchange(&arena, &server, .{ .url = "" });
+    try testing.expectEqualStrings("ok", r.body);
+    try testing.expectEqualStrings("none", r.header("content-encoding").?);
 }
 
 test "broken responses are errors, not crashes" {
