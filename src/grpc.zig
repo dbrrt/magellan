@@ -1,10 +1,12 @@
-//! gRPC calls, with JSON messages. The types come from the server itself,
-//! through its reflection service. A URL without a method shows them.
+//! gRPC calls, with JSON messages. The types come from a .proto file or from
+//! the server itself, through its reflection service. A URL without a method
+//! shows them.
 
 const std = @import("std");
 const http = @import("http.zig");
 const http2 = @import("http2.zig");
 const protobuf = @import("protobuf.zig");
+const proto = @import("proto.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Header = std.http.Header;
@@ -14,16 +16,18 @@ pub const Request = struct {
     uri: std.Uri,
     authority: []const u8,
     metadata: []const Header,
-    /// Without these, the server is asked what it offers.
+    /// Without these, the answer is a list of what there is.
     service: []const u8,
     method: []const u8,
     message: std.json.Value,
+    /// The path of a .proto file, or empty to ask the server.
+    proto: []const u8,
 };
 
 pub const Error = http.DraftError || error{ InvalidMethodPath, ManagedMetadata, InvalidJson };
 
 /// Everything returned lives in `arena`.
-pub fn prepare(arena: Allocator, url: []const u8, headers: []const u8, body: []const u8) Error!Request {
+pub fn prepare(arena: Allocator, url: []const u8, headers: []const u8, body: []const u8, proto_path: []const u8) Error!Request {
     const uri = try http.parseUrl(arena, url);
     if (uri.query != null or uri.fragment != null) return error.InvalidMethodPath;
     const path = uri.path.percent_encoded;
@@ -56,6 +60,7 @@ pub fn prepare(arena: Allocator, url: []const u8, headers: []const u8, body: []c
         .service = service,
         .method = method,
         .message = try protobuf.parseJson(arena, if (text.len == 0) "{}" else try arena.dupe(u8, text)),
+        .proto = proto_path,
     };
 }
 
@@ -63,8 +68,6 @@ pub fn prepare(arena: Allocator, url: []const u8, headers: []const u8, body: []c
 /// a sentence that explains a failure.
 pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request, detail: *[]const u8) !http.Response {
     var connection: http2.Connection = undefined;
-    try connection.open(gpa, io, request.uri);
-    defer connection.close();
     var client: Client(*http2.Connection) = .{
         .connection = &connection,
         .arena = arena,
@@ -73,6 +76,13 @@ pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request, detail: 
         .detail = detail,
         .schema = .{ .arena = arena },
     };
+    if (request.proto.len > 0) {
+        try proto.load(arena, io, request.proto, &client.schema, detail);
+        // The file has the answer, so the server is left alone.
+        if (request.method.len == 0) return client.run();
+    }
+    try connection.open(gpa, io, request.uri);
+    defer connection.close();
     return client.run();
 }
 
@@ -300,7 +310,7 @@ fn Client(comptime Connection: type) type {
                 result = try self.call(reflection_services[self.reflection], "ServerReflectionInfo", body.items, false);
             }
             if (result.status == .UNIMPLEMENTED)
-                return self.fail("The server does not offer reflection, which Magellan needs to learn its message types.", .{});
+                return self.fail("The server does not offer reflection, so Magellan cannot learn its message types. Set a .proto file.", .{});
             if (result.status != .OK)
                 return self.fail("Reading the schema failed with {s}: {s}", .{ try self.statusName(result.status), result.message });
             if (result.messages.len == 0) return error.InvalidProtobuf;
@@ -316,6 +326,8 @@ fn Client(comptime Connection: type) type {
 
         /// Reads the files that declare a service, and all they import.
         fn loadService(self: *Self, name: []const u8) !*const protobuf.Service {
+            if (self.request.proto.len > 0) return self.schema.services.get(name) orelse
+                self.fail("{s} has no service {s}.", .{ self.request.proto, name });
             const files = try self.ask(.file_containing_symbol, name) orelse
                 return self.fail("The server has no service {s}.", .{name});
             try self.addFiles(files);
@@ -331,7 +343,26 @@ fn Client(comptime Connection: type) type {
             while (try it.next()) |f| if (f.number == 1) try self.schema.addFile(try f.bytes());
         }
 
+        fn describeFile(self: *Self) ![]const u8 {
+            const names = try self.arena.alloc([]const u8, self.schema.services.count());
+            if (names.len == 0) return self.fail("{s} declares no services.", .{self.request.proto});
+            var it = self.schema.services.keyIterator();
+            for (names) |*name| name.* = it.next().?.*;
+            std.mem.sort([]const u8, names, {}, struct {
+                fn before(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.lessThan(u8, a, b);
+                }
+            }.before);
+            var out: Io.Writer.Allocating = .init(self.arena);
+            for (names, 0..) |name, i| {
+                if (i > 0) try out.writer.writeAll("\n");
+                try protobuf.Schema.describeService(&out.writer, self.schema.services.get(name).?);
+            }
+            return out.written();
+        }
+
         fn describeServer(self: *Self) ![]const u8 {
+            if (self.request.proto.len > 0) return self.describeFile();
             // The value means nothing, but some servers ignore an empty one.
             const services = try self.ask(.list_services, "*") orelse return error.InvalidProtobuf;
             var out: Io.Writer.Allocating = .init(self.arena);
@@ -379,7 +410,7 @@ test "the address names the method" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const r = try prepare(a, "localhost:50051/pkg.v1.Greeter/SayHello", "X-Key: K\nuser-agent: me", "{\"a\": 1}");
+    const r = try prepare(a, "localhost:50051/pkg.v1.Greeter/SayHello", "X-Key: K\nuser-agent: me", "{\"a\": 1}", "");
     try testing.expectEqualStrings("http", r.uri.scheme);
     try testing.expectEqualStrings("localhost:50051", r.authority);
     try testing.expectEqualStrings("pkg.v1.Greeter", r.service);
@@ -389,7 +420,7 @@ test "the address names the method" {
         .{ .name = "user-agent", .value = "me" },
     }), r.metadata);
 
-    const bare = try prepare(a, "api.example.com/", "", "");
+    const bare = try prepare(a, "api.example.com/", "", "", "");
     try testing.expectEqualStrings("https", bare.uri.scheme);
     try testing.expectEqualStrings("api.example.com", bare.authority);
     try testing.expectEqualStrings("", bare.service);
@@ -400,11 +431,11 @@ test "bad gRPC drafts are refused" {
     defer arena.deinit();
     const a = arena.allocator();
     for ([_][]const u8{ "x/a/b/c", "x/a/b?c=d", "x/a b/c", "x/a#b" }) |url|
-        try testing.expectError(error.InvalidMethodPath, prepare(a, url, "", ""));
-    try testing.expectError(error.ManagedMetadata, prepare(a, "x", "Content-Type: a/b", ""));
-    try testing.expectError(error.InvalidHeader, prepare(a, "x", "nope", ""));
-    try testing.expectError(error.InvalidJson, prepare(a, "x", "", "{a}"));
-    try testing.expectError(error.MissingUrl, prepare(a, "", "", ""));
+        try testing.expectError(error.InvalidMethodPath, prepare(a, url, "", "", ""));
+    try testing.expectError(error.ManagedMetadata, prepare(a, "x", "Content-Type: a/b", "", ""));
+    try testing.expectError(error.InvalidHeader, prepare(a, "x", "nope", "", ""));
+    try testing.expectError(error.InvalidJson, prepare(a, "x", "", "{a}", ""));
+    try testing.expectError(error.MissingUrl, prepare(a, "", "", "", ""));
 }
 
 /// Answers exchanges in order and remembers what was sent.
@@ -453,7 +484,7 @@ fn runScript(arena: Allocator, script: *Script, url: []const u8, body: []const u
         .connection = script,
         .arena = arena,
         .io = testing.io,
-        .request = try prepare(arena, url, "", body),
+        .request = try prepare(arena, url, "", body, ""),
         .detail = detail,
         .schema = .{ .arena = arena },
     };
@@ -539,8 +570,8 @@ test "failures say what went wrong" {
     for ([_]Case{
         .{ "x/t.S/One", "{\"m\":1}", &.{schema}, "t.M has no field \"m\"." },
         .{ "x/t.S/Two", "", &.{schema}, "t.S has no method Two." },
-        .{ "x/t.S/One", "", &.{ unimplemented, unimplemented }, "The server does not offer reflection, which Magellan needs to learn its message types." },
-        .{ "x", "", &.{ not_found, not_found }, "The server does not offer reflection, which Magellan needs to learn its message types." },
+        .{ "x/t.S/One", "", &.{ unimplemented, unimplemented }, "The server does not offer reflection, so Magellan cannot learn its message types. Set a .proto file." },
+        .{ "x", "", &.{ not_found, not_found }, "The server does not offer reflection, so Magellan cannot learn its message types. Set a .proto file." },
         .{ "x/t.S/One", "", &.{try testReply(arena, &.{"\x3a\x02\x08\x05"}, &ok_trailers)}, "The server has no service t.S." },
         .{ "x", "", &.{.{ .headers = &.{.{ .name = ":status", .value = "405" }} }}, "The server answered with HTTP status 405, but not as gRPC." },
         .{ "x", "", &.{.{ .reset = 11 }}, "Reading the schema failed with RESOURCE_EXHAUSTED: The server cut the call off (HTTP/2 error 11)." },
@@ -566,4 +597,33 @@ test "a call that fails shows the server's message" {
     try testing.expectEqual(5, r.status);
     try testing.expectEqualStrings("NOT_FOUND", r.reason);
     try testing.expectEqualStrings("no such thing", r.body);
+}
+
+test "a .proto file takes the place of reflection" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "x.proto", .data = "package t; message M { optional int32 n = 1; } service S { rpc One(M) returns (M); } service A {}" });
+    const path = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/x.proto", .{&tmp.sub_path});
+    var detail: []const u8 = "";
+    // Nothing listens there, and nothing is asked.
+    const listed = try send(testing.allocator, arena, testing.io, try prepare(arena, "localhost:1", "", "", path), &detail);
+    try testing.expectEqualStrings("service t.A {\n}\n\nservice t.S {\n  rpc One(t.M) returns (t.M);\n}\n", listed.body);
+    try testing.expectError(error.CallFailed, send(testing.allocator, arena, testing.io, try prepare(arena, "localhost:1/t.X", "", "", path), &detail));
+    try testing.expect(std.mem.endsWith(u8, detail, "x.proto has no service t.X."));
+
+    var script: Script = .{ .replies = &.{try testReply(arena, &.{"\x08\x07"}, &ok_trailers)} };
+    var client: Client(*Script) = .{
+        .connection = &script,
+        .arena = arena,
+        .io = testing.io,
+        .request = try prepare(arena, "x/t.S/One", "", "{\"n\": 5}", path),
+        .detail = &detail,
+        .schema = .{ .arena = arena },
+    };
+    try proto.load(arena, testing.io, path, &client.schema, &detail);
+    try testing.expectEqualStrings("{\"n\":7}", (try client.run()).body);
+    try testing.expectEqualStrings("/t.S/One", script.paths[0]);
 }

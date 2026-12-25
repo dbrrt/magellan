@@ -4,6 +4,9 @@ const std = @import("std");
 const http = @import("http.zig");
 const graphql = @import("graphql.zig");
 const grpc = @import("grpc.zig");
+const aws = @import("aws.zig");
+const vars = @import("variables.zig");
+const Auth = @import("auth.zig").Auth;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
@@ -32,6 +35,8 @@ pub const Method = enum {
 
 /// What the user typed, unvalidated.
 pub const Draft = struct {
+    /// What the user calls it. Not sent.
+    name: []const u8 = "",
     method: Method = .GET,
     /// For gRPC, the path is `package.Service/Method`.
     url: []const u8,
@@ -41,21 +46,62 @@ pub const Draft = struct {
     body: []const u8 = "",
     /// Only used by GraphQL.
     variables: []const u8 = "",
+    /// The .proto file with the service, only used by gRPC. Without one, the
+    /// server is asked.
+    proto: []const u8 = "",
+    auth: Auth = .{},
 
-    /// Leaves out empty variables, so other requests are saved as they were
-    /// before GraphQL was added.
+    /// Every text field, for code that treats them all the same.
+    pub const texts = .{ "name", "url", "headers", "body", "variables", "proto" };
+
+    /// Leaves out what is empty and not in every request, so other requests
+    /// are saved as they were before those fields were added.
     pub fn jsonStringify(self: Draft, out: anytype) !void {
         try out.beginObject();
+        if (self.name.len > 0) {
+            try out.objectField("name");
+            try out.write(self.name);
+        }
         inline for (.{ "method", "url", "headers", "body" }) |name| {
             try out.objectField(name);
             try out.write(@field(self, name));
         }
-        if (self.variables.len > 0) {
-            try out.objectField("variables");
-            try out.write(self.variables);
+        inline for (.{ "variables", "proto" }) |name| if (@field(self, name).len > 0) {
+            try out.objectField(name);
+            try out.write(@field(self, name));
+        };
+        if (self.auth.type != .none) {
+            try out.objectField("auth");
+            try out.write(self.auth);
         }
         try out.endObject();
     }
+
+    /// The first variable without a value, where one is needed. The bodies are
+    /// left out, because they can hold templates of their own.
+    pub fn missing(self: *const Draft, variables: []const vars.Variable) ?[]const u8 {
+        for ([_][]const u8{ self.url, self.headers, if (self.method == .GRPC) self.proto else "" }) |text|
+            if (vars.missing(variables, text)) |name| return name;
+        if (self.auth.type != .none) inline for (Auth.texts) |field|
+            if (vars.missing(variables, @field(self.auth, field))) |name| return name;
+        return null;
+    }
+
+    /// Fills in the variables. The result lives in `arena`.
+    fn fill(self: Draft, arena: Allocator, variables: []const vars.Variable) !Draft {
+        if (self.missing(variables) != null) return error.UnfilledVariable;
+        var filled = self;
+        inline for (texts) |field| @field(filled, field) = try vars.fill(arena, variables, @field(self, field));
+        inline for (Auth.texts) |field| @field(filled.auth, field) = try vars.fill(arena, variables, @field(self.auth, field));
+        return filled;
+    }
+};
+
+/// What a request needs to know about its surroundings.
+pub const Context = struct {
+    variables: []const vars.Variable = &.{},
+    /// Where `~` leads in a file name.
+    home: []const u8 = "",
 };
 
 const Prepared = union(enum) {
@@ -64,10 +110,19 @@ const Prepared = union(enum) {
     grpc: grpc.Request,
 
     /// Validates a draft. Everything returned lives in `arena`.
-    fn init(arena: Allocator, draft: Draft) !Prepared {
-        return switch (draft.method) {
+    /// `now` is in seconds since 1970.
+    fn init(arena: Allocator, typed: Draft, context: Context, now: u64) !Prepared {
+        var draft = try typed.fill(arena, context.variables);
+        if (draft.method == .GRPC) switch (draft.auth.type) {
+            .query => return error.QueryKeyInGrpc,
+            .aws => return error.AwsInGrpc,
+            else => {},
+        };
+        draft.url = try draft.auth.addToUrl(arena, draft.url);
+        draft.headers = try draft.auth.addToHeaders(arena, draft.headers);
+        var prepared: Prepared = switch (draft.method) {
             .GRAPHQL => .{ .graphql = try graphql.prepare(arena, draft.url, draft.headers, draft.body, draft.variables) },
-            .GRPC => .{ .grpc = try grpc.prepare(arena, draft.url, draft.headers, draft.body) },
+            .GRPC => .{ .grpc = try grpc.prepare(arena, draft.url, draft.headers, draft.body, try filePath(arena, draft.proto, context.home)) },
             else => |method| .{ .http = try http.prepare(arena, .{
                 .method = method.toHttp(),
                 .url = draft.url,
@@ -75,6 +130,18 @@ const Prepared = union(enum) {
                 .body = draft.body,
             }) },
         };
+        if (draft.auth.type == .aws) try aws.sign(arena, switch (prepared) {
+            .http => |*request| request,
+            .graphql => |*request| &request.http,
+            .grpc => unreachable,
+        }, draft.auth, now);
+        return prepared;
+    }
+
+    fn filePath(arena: Allocator, typed: []const u8, home: []const u8) ![]const u8 {
+        const path = std.mem.trim(u8, typed, " \t");
+        if (home.len == 0 or !std.mem.startsWith(u8, path, "~/")) return path;
+        return std.fs.path.join(arena, &.{ home, path[2..] });
     }
 };
 
@@ -105,6 +172,19 @@ pub fn describe(err: anyerror) []const u8 {
         error.Http2ProtocolError, error.InvalidHeaderBlock => "The server broke the HTTP/2 rules.",
         error.Http2GoAway => "The server is shutting the connection down. Try again.",
         error.InvalidProtobuf => "The server sent a message that does not match its schema.",
+        error.UnfilledVariable => "A {{variable}} has no value. Pick an environment that sets it, with :environments.",
+        error.MissingToken => "Enter a token, or set the type to None.",
+        error.MissingUser => "Enter a user name, or set the type to None.",
+        error.InvalidUser => "The user name cannot contain a colon.",
+        error.InvalidKeyName => "Enter the name of the key, as the API calls it.",
+        error.InvalidSecret => "The credentials cannot contain line breaks or control characters.",
+        error.DuplicateAuth => "The headers already contain what the authentication sets. Remove one of them.",
+        error.MissingAwsKey => "Enter the access key and the secret key.",
+        error.InvalidAwsScope => "Enter the region and the service, such as eu-de and s3.",
+        error.AwsInGrpc => "gRPC calls cannot have an AWS signature.",
+        error.InvalidVariable => "Each variable needs its own line, as name = value.",
+        error.DuplicateVariable => "Two variables have the same name. Remove one of them.",
+        error.QueryKeyInGrpc => "gRPC has no query parameters. Send the API key in a header.",
         error.OutOfMemory => "Out of memory.",
         else => @errorName(err),
     };
@@ -122,7 +202,7 @@ pub const Job = struct {
     /// Says more about a failure than its error can. Lives in `arena`.
     detail: []const u8 = "",
 
-    pub fn start(gpa: Allocator, io: Io, draft: Draft) !*Job {
+    pub fn start(gpa: Allocator, io: Io, draft: Draft, context: Context) !*Job {
         const job = try gpa.create(Job);
         errdefer gpa.destroy(job);
         job.* = .{
@@ -133,7 +213,8 @@ pub const Job = struct {
             .future = undefined,
         };
         errdefer job.arena.deinit();
-        job.request = try .init(job.arena.allocator(), draft);
+        const now = Io.Timestamp.now(io, .real).toSeconds();
+        job.request = try .init(job.arena.allocator(), draft, context, @intCast(@max(now, 0)));
         job.future = try io.concurrent(run, .{job});
         return job;
     }
@@ -168,19 +249,77 @@ test "destroying a job cancels a server that never answers" {
     try server.start("");
     defer server.stop();
     var url_buffer: [64]u8 = undefined;
-    const job = try Job.start(testing.allocator, testing.io, .{ .url = server.url(&url_buffer) });
+    const job = try Job.start(testing.allocator, testing.io, .{ .url = server.url(&url_buffer) }, .{});
     try testing.io.sleep(.fromMilliseconds(50), .awake);
     try testing.expect(!job.isDone());
     job.destroy();
 }
 
-test "only GraphQL requests are saved with variables" {
+test "variables and auth are only saved when they are used" {
     const json = try std.json.Stringify.valueAlloc(testing.allocator, [_]Draft{
         .{ .url = "a" },
         .{ .method = .GRAPHQL, .url = "b", .variables = "{}" },
+        .{ .url = "c", .auth = .{ .type = .bearer, .secret = "t" } },
     }, .{});
     defer testing.allocator.free(json);
     try testing.expectEqualStrings(
-        \\[{"method":"GET","url":"a","headers":"","body":""},{"method":"GRAPHQL","url":"b","headers":"","body":"","variables":"{}"}]
+        \\[{"method":"GET","url":"a","headers":"","body":""},{"method":"GRAPHQL","url":"b","headers":"","body":"","variables":"{}"},{"method":"GET","url":"c","headers":"","body":"","auth":{"type":"bearer","name":"","secret":"t"}}]
     , json);
+}
+
+test "auth reaches the request in every protocol" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const bearer: Auth = .{ .type = .bearer, .secret = "t" };
+    const rest: Prepared = try .init(arena.allocator(), .{ .url = "a.test", .auth = bearer }, .{}, 0);
+    try testing.expectEqualStrings("Bearer t", rest.http.standard.authorization.override);
+    const gql: Prepared = try .init(arena.allocator(), .{ .method = .GRAPHQL, .url = "a.test", .auth = bearer }, .{}, 0);
+    try testing.expectEqualStrings("Bearer t", gql.graphql.http.standard.authorization.override);
+    const rpc: Prepared = try .init(arena.allocator(), .{ .method = .GRPC, .url = "a.test", .auth = bearer }, .{}, 0);
+    try testing.expectEqualStrings("authorization", rpc.grpc.metadata[0].name);
+    try testing.expectEqualStrings("Bearer t", rpc.grpc.metadata[0].value);
+
+    const key: Auth = .{ .type = .query, .name = "key", .secret = "k" };
+    const query: Prepared = try .init(arena.allocator(), .{ .url = "a.test/x", .auth = key }, .{}, 0);
+    try testing.expectEqualStrings("key=k", query.http.uri.query.?.percent_encoded);
+    try testing.expectError(error.UnfilledVariable, Prepared.init(arena.allocator(), .{ .url = "{{host}}/x" }, .{}, 0));
+    try testing.expectError(error.QueryKeyInGrpc, Prepared.init(arena.allocator(), .{ .method = .GRPC, .url = "a.test", .auth = key }, .{}, 0));
+}
+
+test "an AWS signature covers the filled in request" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const auth: Auth = .{ .type = .aws, .name = "{{id}}", .secret = "{{key}}", .region = "eu-de", .service = "s3" };
+    const context: Context = .{ .variables = &.{ .{ .name = "id", .value = "ID" }, .{ .name = "key", .value = "K" } } };
+    for ([_]Method{ .GET, .GRAPHQL }) |method| {
+        const prepared: Prepared = try .init(arena.allocator(), .{ .method = method, .url = "a.test", .auth = auth }, context, 0);
+        const sent = switch (prepared) {
+            .http => |r| r,
+            .graphql => |r| r.http,
+            .grpc => unreachable,
+        };
+        try testing.expect(std.mem.startsWith(u8, sent.standard.authorization.override, "AWS4-HMAC-SHA256 Credential=ID/19700101/eu-de/s3/"));
+    }
+    try testing.expectError(error.AwsInGrpc, Prepared.init(arena.allocator(), .{ .method = .GRPC, .url = "a.test", .auth = auth }, context, 0));
+}
+
+test "variables are filled in everywhere, and needed outside the body" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const context: Context = .{ .variables = &.{.{ .name = "v", .value = "1" }}, .home = "/home/me" };
+    const post: Prepared = try .init(arena.allocator(), .{ .method = .POST, .url = "a.test/{{v}}", .headers = "X-{{v}}: {{v}}", .body = "{{v}} {{w}}" }, context, 0);
+    try testing.expectEqualStrings("/1", post.http.uri.path.percent_encoded);
+    try testing.expectEqualDeep(std.http.Header{ .name = "X-1", .value = "1" }, post.http.extra[0]);
+    try testing.expectEqualStrings("1 {{w}}", post.http.body);
+    const rpc: Prepared = try .init(arena.allocator(), .{ .method = .GRPC, .url = "a.test", .proto = "~/{{v}}.proto" }, context, 0);
+    try testing.expectEqualStrings("/home/me/1.proto", rpc.grpc.proto);
+    for ([_]Draft{
+        .{ .url = "{{w}}" },
+        .{ .url = "a.test", .headers = "X: {{w}}" },
+        .{ .url = "a.test", .auth = .{ .type = .bearer, .secret = "{{w}}" } },
+        .{ .url = "a.test", .method = .GRPC, .proto = "{{w}}" },
+    }) |draft| {
+        try testing.expectEqualStrings("w", draft.missing(context.variables).?);
+        try testing.expectError(error.UnfilledVariable, Prepared.init(arena.allocator(), draft, context, 0));
+    }
 }

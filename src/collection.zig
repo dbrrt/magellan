@@ -51,7 +51,7 @@ pub fn checkName(name: []const u8) error{BadName}!void {
 
 const File = struct { requests: []const request.Draft };
 
-/// The directory holding the collection files.
+/// A directory of collection files, or of environments.
 pub const Storage = struct {
     gpa: Allocator,
     io: Io,
@@ -85,16 +85,24 @@ pub const Storage = struct {
     /// Reads a collection's requests into `arena`. Anything unexpected in the
     /// file is an error, because saving would drop it.
     pub fn load(self: Storage, arena: Allocator, collection: *Collection) ![]const request.Draft {
+        return (try self.loadAs(File, arena, collection)).requests;
+    }
+
+    pub fn loadAs(self: Storage, comptime T: type, arena: Allocator, collection: *Collection) !T {
         var buf: [max_name + extension.len]u8 = undefined;
         const bytes = try self.dir.readFileAlloc(self.io, fileName(&buf, collection.name), arena, .limited(max_file));
-        const file = try std.json.parseFromSliceLeaky(File, arena, bytes, .{});
+        const file = try std.json.parseFromSliceLeaky(T, arena, bytes, .{});
         collection.seen = hash(bytes);
-        return file.requests;
+        return file;
     }
 
     pub fn save(self: Storage, collection: *Collection, drafts: []const request.Draft) !void {
+        try self.saveAs(collection, File{ .requests = drafts });
+    }
+
+    pub fn saveAs(self: Storage, collection: *Collection, contents: anytype) !void {
         errdefer collection.unsaved = true;
-        const json = try std.json.Stringify.valueAlloc(self.gpa, File{ .requests = drafts }, .{ .whitespace = .indent_2 });
+        const json = try std.json.Stringify.valueAlloc(self.gpa, contents, .{ .whitespace = .indent_2 });
         defer self.gpa.free(json);
         if (collection.seen == hash(json) and !collection.unsaved) return;
 
@@ -164,9 +172,9 @@ fn hash(bytes: []const u8) u64 {
 pub fn describe(err: anyerror) []const u8 {
     return switch (err) {
         error.BadName => "Pick a name of up to 64 bytes, without / \\ or :, that is not \"all\" and does not start with a dot.",
-        error.NameTaken => "A collection with that name already exists.",
+        error.NameTaken => "That name already exists.",
         error.ChangedOnDisk => "The file was changed outside Magellan. Restart to load it.",
-        error.NoStorage => "Collections cannot be saved, because the data directory is not available.",
+        error.NoStorage => "Nothing can be saved, because the data directory is not available.",
         error.AccessDenied, error.PermissionDenied => "Permission denied.",
         error.NoSpaceLeft => "The disk is full.",
         else => request.describe(err),

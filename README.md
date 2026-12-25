@@ -61,6 +61,9 @@ magellan
 # Start with a request ready to send
 magellan https://api.github.com/zen
 
+# Copy a Bruno collection and its environments into Magellan
+magellan import path/to/collection
+
 # List all available CLI options
 magellan --help
 ```
@@ -74,20 +77,23 @@ magellan --help
 | Create a request | `n` | |
 | Edit a request | `e` | |
 | Duplicate a request | `d` | Opens the copy in the editor |
+| Set up authentication | `a` | `ctrl-t` in the editor |
 | Send the selected request | `s` | You can send several at once |
 | Send from the editor | `ctrl-r` | `enter` also sends, in the URL field |
 | Cancel a running request | `x` | |
 | View the response | `enter` | Opens the editor if the request was never sent |
 | Switch between body and headers | `h` | In the response view |
 | Move a request to a collection | `m` | Creates the collection if the name is new. `tab` completes |
-| Delete a request or collection | `ctrl-d`, `delete` | Asks first |
+| Name a request | `r` | Leave it empty to remove the name |
+| Delete a request, collection or environment | `ctrl-d`, `delete` | Asks first |
 | Move to the next field | `tab` | `shift-tab` moves back |
 | Move up and down | `↑` `↓`, `k` `j` | `g` and `shift-g` jump to the top and bottom |
 | Show the collections | `:collections`, `esc` | `esc` works from the requests table |
 | Create a collection | `n` | In the collections view |
 | Rename a collection | `r` | In the collections view |
-| Filter the table | `/`filter⏎ | Matches the method, URL, status or collection |
-| Run a command | `:`command⏎ | `collections`, `requests`, `new`, `edit`, `response`, `send` or `quit`. `tab` completes |
+| Show the environments | `v`, `:environments` | `enter` uses one, `n` creates, `e` edits, `r` renames |
+| Filter the table | `/`filter⏎ | Matches the method, URL, name, status or collection |
+| Run a command | `:`command⏎ | `collections`, `requests`, `new`, `edit`, `environments`, `auth`, `response`, `send` or `quit`. `tab` completes |
 | Go back, or clear the filter | `esc` | |
 | Quit | `:quit`, `:q`, `ctrl-c` | |
 
@@ -100,7 +106,7 @@ A collection is a named group of requests. Open one to see only its requests, or
 * A new request joins the collection you have open.
 * Collections are saved as you go. A request outside a collection is gone when you quit.
 * Each collection is one JSON file, in `$XDG_DATA_HOME/magellan/collections` or `~/.local/share/magellan/collections`.
-* Headers are saved as you typed them, tokens included. Only your user can read the files, but check them before you share one.
+* Headers and credentials are saved as you typed them, tokens included. Only your user can read the files, but check them before you share one.
 * A file that changed outside Magellan is never overwritten. Restart to load it.
 
 ```json
@@ -116,6 +122,29 @@ A collection is a named group of requests. Open one to see only its requests, or
 }
 ```
 
+### Importing From Bruno
+
+`magellan import <folder>` copies a [Bruno](https://www.usebruno.com) collection of `.bru` files into a new Magellan collection. Bruno's files are only read, and later changes to them are not picked up.
+
+* Each Bruno environment becomes a Magellan environment, named after the collection. Fill in the secrets there, because Bruno does not write them to its files. An environment that already exists is left as it is.
+* Variables that no environment sets are replaced by their value. Those without a value are listed and left in place.
+* `--env staging` fills in one environment instead of copying them all, and `--var name=value` sets a variable yourself.
+* Headers, variables and authentication set on a folder or the collection are written into each request.
+* Scripts, tests, file uploads, and authentication other than bearer, basic, API keys and AWS signatures are not imported.
+* Bruno's newer YAML collections are not supported yet.
+
+---
+
+## Environments
+
+An environment is a named set of variables. Write `{{base_url}}/users` in a request, and the environment in use says what `base_url` is. The same collection then works for staging and production.
+
+* Press `v` to pick one. Its name is shown above the requests, and it is still in use after a restart.
+* Variables go one per line, as `name = value`. A value can use other variables.
+* They work in every field of a request. A request is not sent while its URL, headers, authentication or `.proto` file has a variable without a value. In a body, such a variable is sent as typed.
+* Values are inserted as they are, so quote and escape them yourself in JSON.
+* Environments are saved next to the collections, in `magellan/environments`. Tokens kept there stay out of the collection files. They are not encrypted, and the editor shows them.
+
 ---
 
 ## Entering A Request
@@ -123,6 +152,15 @@ A collection is a named group of requests. Open one to see only its requests, or
 * A URL without a scheme uses https, or http on localhost.
 * Headers go one per line, as `Name: value`.
 * A valid JSON body is sent as `application/json`, unless you set another content type.
+
+### Authentication
+
+Press `a` on a request, or `ctrl-t` in the editor, to set a bearer token, a user name and password, an API key sent in a header or in the URL, or an AWS signature.
+
+* `←` and `→` change the type, `tab` moves between the fields and `enter` saves. Pick `None` to remove it.
+* The secret is hidden. `ctrl-o` shows it.
+* An AWS signature (version 4) needs the keys, a region and a service, such as `s3`. It also works for S3-compatible storage. gRPC calls cannot have one.
+* Setting the same header by hand as well is an error, so it is always clear which one is sent.
 
 ### GraphQL
 
@@ -136,7 +174,8 @@ Pick `GRAPHQL` as the method. The editor then has a field for the query and one 
 Pick `GRPC` as the method, and write the address as `host:port/package.Service/Method`. The message is JSON.
 
 * Leave out the method to see the service with its message types, or give only the host to see every service.
-* Magellan reads the message types from the server, so the server has to offer [reflection](https://grpc.io/docs/guides/reflection/).
+* Magellan reads the message types from the server, if it offers [reflection](https://grpc.io/docs/guides/reflection/). For other servers, enter the path of a `.proto` file.
+* Imports are looked up in the folder of that file and in every folder above it.
 * A method that takes a stream accepts a list of messages. A streamed response is shown as a list, once it is complete.
 * For a stream that never ends, set a `grpc-timeout` header, such as `5S`. You then see what arrived in that time.
 * Like any URL, an address without a scheme uses TLS unless it is on localhost. Start it with `http://` for a server without TLS.
@@ -149,5 +188,5 @@ Pick `GRPC` as the method, and write the address as `host:port/package.Service/M
 * A redirect is shown as the server sent it. It is not followed.
 * Of the HTTP methods, only POST, PUT and PATCH can send a body.
 * A GraphQL query can hold only one operation. Subscriptions are not supported.
-* gRPC messages cannot be compressed, and `.proto` files cannot be loaded.
+* gRPC messages cannot be compressed.
 * A response body is cut off after 8 MiB.

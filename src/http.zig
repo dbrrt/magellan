@@ -138,7 +138,7 @@ fn standardField(h: *Client.Request.Headers, name: []const u8) ?*Client.Request.
 }
 
 /// RFC 9110 `token`, the grammar for a header name.
-fn isToken(name: []const u8) bool {
+pub fn isToken(name: []const u8) bool {
     if (name.len == 0) return false;
     for (name) |c| {
         if (!std.ascii.isAlphanumeric(c) and

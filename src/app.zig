@@ -10,6 +10,10 @@ const Entry = @import("entry.zig").Entry;
 const collection = @import("collection.zig");
 const Collection = collection.Collection;
 const Viewer = @import("display.zig").Viewer;
+const AuthForm = @import("auth_form.zig").AuthForm;
+const environment = @import("environment.zig");
+const Environment = environment.Environment;
+const vars = @import("variables.zig");
 
 const Rect = zui.Rect;
 
@@ -23,20 +27,22 @@ const logo_width = 37;
 const info_width = 32;
 const header_height = 6;
 
-const View = enum { collections, requests, request, response };
-/// In tab order. Only GraphQL has variables.
-const Field = enum(usize) { method, url, headers, body, variables };
+const View = enum { collections, requests, request, response, environments, environment };
+/// In tab order. Only GraphQL has variables, and only gRPC a .proto file.
+const Field = enum { method, url, headers, body, variables, proto };
 const PromptMode = enum {
     closed,
     command,
     filter,
-    // These ask for a collection name.
+    // These ask for the name of a collection or an environment.
     create,
     rename,
     move,
+    /// Asks what to call a request.
+    title,
 };
 
-const Command = enum { collections, requests, new, edit, response, send, quit };
+const Command = enum { collections, requests, new, edit, environments, auth, response, send, quit };
 const command_names = std.meta.fieldNames(Command);
 
 /// Idle ticks a message stays up, at the default 100 ms per tick.
@@ -58,6 +64,19 @@ pub const App = struct {
     /// Row in the collections view. Row 0 is `all`.
     collection_cursor: usize = 0,
 
+    /// Where environments are saved. Without it they cannot be created.
+    environment_storage: ?collection.Storage = null,
+    /// Sorted by name.
+    environments: std.ArrayList(*Environment) = .empty,
+    /// Fills in the variables of every request that is sent.
+    active: ?*Environment = null,
+    /// Row in the environments view. Row 0 is `none`.
+    environment_cursor: usize = 0,
+    /// The variables being edited, one per line.
+    environment_text: zui.TextArea,
+    /// Where `~` leads in a file name.
+    home: []const u8 = "",
+
     /// Entries matching the filter. Always has room for every entry.
     visible: std.ArrayList(*Entry) = .empty,
     /// Index into `visible`.
@@ -74,6 +93,7 @@ pub const App = struct {
     headers: zui.TextArea,
     body: zui.TextArea,
     variables: zui.TextArea,
+    proto: zui.TextInput,
 
     // Response
     viewer: Viewer = .{},
@@ -84,6 +104,8 @@ pub const App = struct {
     filter: zui.TextInput,
     name: zui.TextInput,
     confirm: ?zui.Dialog = null,
+    /// Edits the credentials of `current`.
+    auth_form: ?AuthForm = null,
 
     flash: []const u8 = "",
     flash_buffer: [256]u8 = undefined,
@@ -109,6 +131,8 @@ pub const App = struct {
             .headers = .init(gpa),
             .body = .init(gpa),
             .variables = .init(gpa),
+            .proto = .init(gpa),
+            .environment_text = .init(gpa),
             .command = .init(gpa),
             .filter = .init(gpa),
             .name = .init(gpa),
@@ -118,6 +142,10 @@ pub const App = struct {
         app.headers.placeholder_style = theme.hint;
         app.body.placeholder_style = theme.hint;
         app.variables.placeholder_style = theme.hint;
+        app.proto.placeholder = "~/project/service.proto, or nothing to ask the server";
+        app.proto.placeholder_style = theme.hint;
+        app.environment_text.placeholder = "base_url = https://api.example.com";
+        app.environment_text.placeholder_style = theme.hint;
         return app;
     }
 
@@ -127,15 +155,21 @@ pub const App = struct {
         for (self.collections.items) |c| c.destroy(self.gpa);
         self.collections.deinit(self.gpa);
         if (self.storage) |*storage| storage.close();
+        for (self.environments.items) |env| env.destroy(self.gpa);
+        self.environments.deinit(self.gpa);
+        if (self.environment_storage) |*storage| storage.close();
         self.visible.deinit(self.gpa);
         self.viewer.deinit(self.gpa);
         self.url.deinit();
         self.headers.deinit();
         self.body.deinit();
         self.variables.deinit();
+        self.proto.deinit();
+        self.environment_text.deinit();
         self.command.deinit();
         self.filter.deinit();
         self.name.deinit();
+        self.closeAuth();
         self.* = undefined;
     }
 
@@ -159,6 +193,25 @@ pub const App = struct {
         }
         std.mem.sort(*Collection, self.collections.items, {}, Collection.lessThan);
         self.refresh();
+    }
+
+    /// Takes ownership of `storage`, reads every environment in it, and goes
+    /// back to the one that was in use.
+    pub fn loadEnvironments(self: *App, storage: collection.Storage) !void {
+        self.environment_storage = storage;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        for (try storage.list(arena.allocator())) |name| {
+            try self.environments.ensureUnusedCapacity(self.gpa, 1);
+            const env = try Environment.create(self.gpa, name);
+            env.load(self.gpa, storage) catch {
+                env.destroy(self.gpa);
+                self.flashErrorFmt("Could not read the environment {s}.json, so it was left alone.", .{name});
+                continue;
+            };
+            self.environments.appendAssumeCapacity(env);
+        }
+        self.active = self.findEnvironment(environment.readActive(arena.allocator(), storage));
     }
 
     fn add(self: *App, draft: request.Draft, c: ?*Collection) !*Entry {
@@ -196,7 +249,7 @@ pub const App = struct {
                 } else {
                     // `:quit` asks again too, so only its Enter keeps the warning.
                     if (self.prompt_mode != .command and !key.matches(':', .{})) self.warned = false;
-                    self.handleKey(key) catch |err| self.flashError(collection.describe(err));
+                    self.handleKey(key) catch |err| self.explain(err);
                 }
             },
             .tick => {
@@ -205,21 +258,34 @@ pub const App = struct {
             },
             .resize => {},
         }
-        // While the modal is open the cursor must stay on the request it names,
+        // While a modal is open the cursor must stay on the request it is about,
         // even if that request finishes and stops matching the filter.
-        if (self.view_kind == .requests and self.confirm == null) self.refresh();
+        if (self.view_kind == .requests and self.confirm == null and self.auth_form == null) self.refresh();
         self.syncFocus();
         return if (self.quit) .quit else .none;
     }
 
+    fn explain(self: *App, err: anyerror) void {
+        if (err == error.UnfilledVariable) if (self.current) |entry| if (entry.draft().missing(self.activeVariables())) |name| {
+            return if (self.active) |env|
+                self.flashErrorFmt("{{{{{s}}}}} has no value in {s}. Set it with :environments.", .{ name, env.file.name })
+            else
+                self.flashErrorFmt("{{{{{s}}}}} has no value. Pick an environment with :environments.", .{name});
+        };
+        self.flashError(collection.describe(err));
+    }
+
     fn handleKey(self: *App, key: zui.Key) !void {
         if (self.confirm != null) return self.confirmKey(key);
+        if (self.auth_form != null) return self.authKey(key);
         if (self.prompt_mode != .closed) return self.promptKey(key);
         switch (self.view_kind) {
             .collections => try self.collectionsKey(key),
             .requests => try self.requestsKey(key),
             .request => try self.editorKey(key),
             .response => try self.responseKey(key),
+            .environments => try self.environmentsKey(key),
+            .environment => try self.environmentKey(key),
         }
     }
 
@@ -237,9 +303,12 @@ pub const App = struct {
             } else switch (c) {
                 'n' => try self.run(.new),
                 'e' => try self.run(.edit),
+                'a' => try self.run(.auth),
                 's' => try self.run(.send),
                 'd' => if (self.current) |entry| try self.openIn(entry.draft(), entry.collection),
                 'm' => if (self.current != null) try self.askName(.move, ""),
+                'r' => if (self.current) |entry| try self.askName(.title, entry.name),
+                'v' => self.showEnvironments(),
                 'x' => self.cancel(),
                 '/' => self.prompt_mode = .filter,
                 ':' => self.openCommand(),
@@ -360,6 +429,153 @@ pub const App = struct {
         c.destroy(self.gpa);
     }
 
+    // --- environments -----------------------------------------------------
+
+    fn environmentsKey(self: *App, key: zui.Key) !void {
+        if (self.step(key, self.environment_cursor, self.environments.items.len + 1)) |to| {
+            self.environment_cursor = to;
+        } else if (key.is(.enter)) {
+            try self.useEnvironment(self.selectedEnvironment());
+            self.view_kind = .requests;
+        } else if (key.is(.escape)) {
+            self.view_kind = .requests;
+        } else if (key.matches('n', .{})) {
+            try self.askName(.create, "");
+        } else if (key.matches('e', .{})) {
+            if (self.selectedEnvironment()) |env| try self.editEnvironment(env);
+        } else if (key.matches('r', .{})) {
+            if (self.selectedEnvironment()) |env| try self.askName(.rename, env.file.name);
+        } else if (key.matches('d', .{ .ctrl = true }) or key.is(.delete)) {
+            self.askDelete();
+        } else if (key.matches(':', .{})) {
+            self.openCommand();
+        }
+    }
+
+    fn environmentKey(self: *App, key: zui.Key) !void {
+        if (!key.is(.escape)) {
+            _ = try self.environment_text.handleKey(key);
+            return;
+        }
+        // A mistake keeps the editor open, with the reason below it.
+        try self.storeEnvironment();
+        self.view_kind = .environments;
+    }
+
+    fn editEnvironment(self: *App, env: *Environment) !void {
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        try self.environment_text.setText(try vars.format(arena.allocator(), env.variables));
+        self.environment_text.scroll = 0;
+        self.view_kind = .environment;
+    }
+
+    fn storeEnvironment(self: *App) !void {
+        const env = self.selectedEnvironment() orelse return;
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        try env.set(self.gpa, try vars.parse(arena.allocator(), self.environment_text.text()));
+        // As with requests, the change counts even if the file cannot be written.
+        self.saveEnvironment(env) catch |err| self.flashErrorFmt("Not saved. {s}", .{collection.describe(err)});
+    }
+
+    fn saveEnvironment(self: *App, env: *Environment) !void {
+        errdefer env.file.unsaved = true;
+        try env.save(self.gpa, self.environment_storage orelse return error.NoStorage);
+    }
+
+    /// The environment under the cursor, or null on the `none` row.
+    fn selectedEnvironment(self: *const App) ?*Environment {
+        if (self.environment_cursor == 0) return null;
+        return self.environments.items[self.environment_cursor - 1];
+    }
+
+    fn selectEnvironment(self: *App, env: ?*Environment) void {
+        self.environment_cursor = 0;
+        for (self.environments.items, 1..) |other, row| {
+            if (other == env) self.environment_cursor = row;
+        }
+    }
+
+    fn findEnvironment(self: *const App, name: []const u8) ?*Environment {
+        for (self.environments.items) |env| {
+            if (std.ascii.eqlIgnoreCase(env.file.name, name)) return env;
+        }
+        return null;
+    }
+
+    fn checkEnvironmentName(self: *const App, name: []const u8, own: ?*Environment) !void {
+        try collection.checkName(name);
+        // `none` is the row that stops using one.
+        if (std.ascii.eqlIgnoreCase(name, "none")) return error.BadName;
+        if (self.findEnvironment(name)) |other| if (other != own) return error.NameTaken;
+    }
+
+    fn createEnvironment(self: *App, name: []const u8) !void {
+        try self.checkEnvironmentName(name, null);
+        const storage = self.environment_storage orelse return error.NoStorage;
+        try self.environments.ensureUnusedCapacity(self.gpa, 1);
+        const env = try Environment.create(self.gpa, name);
+        {
+            errdefer env.destroy(self.gpa);
+            try env.save(self.gpa, storage);
+        }
+        self.environments.appendAssumeCapacity(env);
+        std.mem.sort(*Environment, self.environments.items, {}, Environment.lessThan);
+        self.selectEnvironment(env);
+        try self.editEnvironment(env);
+    }
+
+    fn renameEnvironment(self: *App, env: *Environment, name: []const u8) !void {
+        try self.checkEnvironmentName(name, env);
+        const storage = self.environment_storage orelse return error.NoStorage;
+        const owned = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned);
+        try storage.rename(env.file, owned);
+        self.gpa.free(env.file.name);
+        env.file.name = owned;
+        std.mem.sort(*Environment, self.environments.items, {}, Environment.lessThan);
+        self.selectEnvironment(env);
+        if (self.active == env) self.rememberActive();
+    }
+
+    fn deleteEnvironment(self: *App, env: *Environment) !void {
+        const storage = self.environment_storage orelse return error.NoStorage;
+        try storage.delete(env.file);
+        const at = std.mem.indexOfScalar(*Environment, self.environments.items, env).?;
+        _ = self.environments.orderedRemove(at);
+        self.environment_cursor = @min(self.environment_cursor, self.environments.items.len);
+        if (self.active == env) {
+            self.active = null;
+            self.rememberActive();
+        }
+        env.destroy(self.gpa);
+    }
+
+    fn useEnvironment(self: *App, env: ?*Environment) !void {
+        self.active = env;
+        if (env) |e| self.flashInfoFmt("Using {s}.", .{e.file.name}) else self.flashInfo("Using no environment.");
+        self.rememberActive();
+    }
+
+    /// Only a convenience for the next start, so a failure is just mentioned.
+    fn rememberActive(self: *App) void {
+        const storage = self.environment_storage orelse return;
+        environment.writeActive(storage, if (self.active) |env| env.file.name else "") catch
+            self.flashError("The choice of environment could not be saved for the next start.");
+    }
+
+    fn activeVariables(self: *const App) []const vars.Variable {
+        return if (self.active) |env| env.variables else &.{};
+    }
+
+    fn showEnvironments(self: *App) void {
+        self.selectEnvironment(self.active);
+        self.view_kind = .environments;
+    }
+
+    // --- requests ---------------------------------------------------------
+
     fn moveEntry(self: *App, entry: *Entry, name: []const u8) !void {
         const from = entry.collection;
         const found = self.findCollection(name);
@@ -393,10 +609,20 @@ pub const App = struct {
 
     fn runName(self: *App, mode: PromptMode) !void {
         const name = std.mem.trim(u8, self.name.text(), " ");
+        if (mode == .title) {
+            // Without a name, the request goes by its URL again.
+            const entry = self.current orelse return;
+            var draft = entry.draft();
+            draft.name = name;
+            return self.change(entry, draft);
+        }
         if (name.len == 0) return;
+        const environments = self.view_kind == .environments;
         switch (mode) {
-            .create => self.selectCollection(try self.createCollection(name)),
-            .rename => if (self.selectedCollection()) |c| try self.renameCollection(c, name),
+            .create => if (environments) try self.createEnvironment(name) else self.selectCollection(try self.createCollection(name)),
+            .rename => if (environments) {
+                if (self.selectedEnvironment()) |env| try self.renameEnvironment(env, name);
+            } else if (self.selectedCollection()) |c| try self.renameCollection(c, name),
             .move => if (self.current) |entry| try self.moveEntry(entry, name),
             else => unreachable,
         }
@@ -406,6 +632,14 @@ pub const App = struct {
     fn askQuit(self: *App) void {
         if (self.view_kind == .request) self.store() catch {};
         var failed: ?anyerror = null;
+        if (self.view_kind == .environment) self.storeEnvironment() catch |err| {
+            failed = err;
+        };
+        for (self.environments.items) |env| {
+            if (env.file.unsaved) self.saveEnvironment(env) catch |err| {
+                failed = err;
+            };
+        }
         for (self.collections.items) |c| {
             if (c.unsaved) self.save(c) catch |err| {
                 failed = err;
@@ -420,6 +654,7 @@ pub const App = struct {
 
     fn editorKey(self: *App, key: zui.Key) !void {
         if (key.matches('r', .{ .ctrl = true })) return self.sendEdited();
+        if (key.matches('t', .{ .ctrl = true })) return self.openAuth();
         if (self.method.open and self.method.handleKey(key)) return;
         if (key.is(.escape)) return self.showRequests();
         if (self.focus.handleKey(key)) return;
@@ -431,6 +666,7 @@ pub const App = struct {
             .headers => _ = try self.headers.handleKey(key),
             .body => _ = try self.body.handleKey(key),
             .variables => _ = try self.variables.handleKey(key),
+            .proto => _ = try self.proto.handleKey(key),
         }
     }
 
@@ -441,6 +677,7 @@ pub const App = struct {
             return self.showResponse();
         }
         if (key.matches('e', .{})) return self.run(.edit);
+        if (key.matches('a', .{})) return self.run(.auth);
         if (key.matches('s', .{})) return self.run(.send);
         if (key.matches('x', .{})) return self.cancel();
         if (key.matches(':', .{})) return self.openCommand();
@@ -473,13 +710,15 @@ pub const App = struct {
         return switch (self.prompt_mode) {
             .command => &self.command,
             .filter, .closed => &self.filter,
-            .create, .rename, .move => &self.name,
+            .create, .rename, .move, .title => &self.name,
         };
     }
 
     fn askDelete(self: *App) void {
         if (self.view_kind == .collections) {
             if (self.selectedCollection() == null) return;
+        } else if (self.view_kind == .environments) {
+            if (self.selectedEnvironment() == null) return;
         } else if (self.current == null) return;
         self.confirm = .{
             .title = " Delete ",
@@ -505,9 +744,17 @@ pub const App = struct {
             }) catch "Delete this collection?";
             return dialog.render(area, buf);
         }
+        if (self.view_kind == .environments) {
+            const env = self.selectedEnvironment() orelse return;
+            const count = env.variables.len;
+            dialog.message = std.fmt.bufPrint(&message, "Delete this environment and its {d} variable{s}?\n\n{s}", .{
+                count, if (count == 1) "" else "s", env.file.name,
+            }) catch "Delete this environment?";
+            return dialog.render(area, buf);
+        }
         const entry = self.current orelse return;
         // One line, so a long URL cannot push the question out of the box.
-        const url = if (entry.url.len > 0) entry.url else "(no URL)";
+        const url = if (entry.name.len > 0) entry.name else if (entry.url.len > 0) entry.url else "(no URL)";
         const room = area.width -| @as(u16, @intCast(2 + @tagName(entry.method).len + 1));
         const shown = zui.text.truncate(url, room);
         dialog.message = std.fmt.bufPrint(&message, "Delete this request?\n\n{s} {s}", .{
@@ -532,11 +779,42 @@ pub const App = struct {
             if (!accepted) return;
             if (self.view_kind == .collections) {
                 if (self.selectedCollection()) |c| try self.deleteCollection(c);
+            } else if (self.view_kind == .environments) {
+                if (self.selectedEnvironment()) |env| try self.deleteEnvironment(env);
             } else if (self.current) |entry| try self.remove(entry);
         } else if (key.is(.left) or (key.is(.tab) and key.mods.shift)) {
             dialog.selectPrevious();
         } else if (key.is(.right) or key.is(.tab)) {
             dialog.selectNext();
+        }
+    }
+
+    fn openAuth(self: *App) !void {
+        const entry = self.current orelse return;
+        self.method.closePopup();
+        self.closeAuth();
+        self.auth_form = try .init(self.gpa, entry.auth);
+    }
+
+    fn closeAuth(self: *App) void {
+        if (self.auth_form) |*form| form.deinit();
+        self.auth_form = null;
+    }
+
+    fn authKey(self: *App, key: zui.Key) !void {
+        const form = &self.auth_form.?;
+        switch (try form.handleKey(key)) {
+            .open => {},
+            .cancel => self.closeAuth(),
+            .save => {
+                const entry = self.current orelse return self.closeAuth();
+                // A mistake keeps the modal open, with the reason below it.
+                try form.value().check();
+                var draft = if (self.view_kind == .request) self.edited(entry) else entry.draft();
+                draft.auth = form.value();
+                try self.change(entry, draft);
+                self.closeAuth();
+            },
         }
     }
 
@@ -560,20 +838,25 @@ pub const App = struct {
         if (typed.len == 0) return;
         const name = zui.Prompt.complete(typed, command_names) orelse typed;
         const command = std.meta.stringToEnum(Command, name) orelse
-            return self.flashError("No such command. Try collections, requests, new, edit, response, send or quit.");
+            return self.flashError("No such command. Try collections, requests, new, edit, environments, auth, response, send or quit.");
         try self.run(command);
     }
 
     fn run(self: *App, command: Command) !void {
         switch (command) {
             .collections => try self.showCollections(),
+            .environments => {
+                try self.showRequests();
+                self.showEnvironments();
+            },
             .requests => try self.showRequests(),
             .new => try self.open(.{ .url = "" }),
             .quit => self.askQuit(),
-            .edit, .response, .send => {
+            .edit, .auth, .response, .send => {
                 const entry = self.current orelse return self.flashError("No request selected.");
                 switch (command) {
                     .edit => try self.edit(),
+                    .auth => try self.openAuth(),
                     .response => self.showView(.response),
                     .send => try self.send(entry),
                     else => unreachable,
@@ -612,7 +895,7 @@ pub const App = struct {
         if (needle.len == 0) return true;
         var buf: [16]u8 = undefined;
         const group = if (entry.collection) |c| c.name else "";
-        for ([_][]const u8{ @tagName(entry.method), entry.url, entry.statusText(&buf), group }) |text| {
+        for ([_][]const u8{ @tagName(entry.method), entry.url, entry.name, entry.statusText(&buf), group }) |text| {
             if (std.ascii.indexOfIgnoreCase(text, needle) != null) return true;
         }
         return false;
@@ -647,19 +930,31 @@ pub const App = struct {
         try self.headers.setText(entry.headers);
         try self.body.setText(entry.body);
         try self.variables.setText(entry.variables);
+        try self.proto.setText(entry.proto);
         self.focus.set(@intFromEnum(Field.url));
         self.view_kind = .request;
     }
 
     fn store(self: *App) !void {
         const entry = self.current orelse return;
-        try entry.set(self.gpa, .{
+        try self.change(entry, self.edited(entry));
+    }
+
+    fn edited(self: *const App, entry: *const Entry) request.Draft {
+        return .{
             .method = self.editedMethod(),
             .url = self.url.text(),
             .headers = self.headers.text(),
             .body = self.body.text(),
             .variables = self.variables.text(),
-        });
+            .proto = self.proto.text(),
+            .name = entry.name,
+            .auth = entry.auth,
+        };
+    }
+
+    fn change(self: *App, entry: *Entry, draft: request.Draft) !void {
+        try entry.set(self.gpa, draft);
         // Editing goes on if the file cannot be written; quitting warns.
         if (entry.collection) |c| self.save(c) catch |err|
             self.flashErrorFmt("Not saved. {s}", .{collection.describe(err)});
@@ -677,7 +972,7 @@ pub const App = struct {
     fn send(self: *App, entry: *Entry) !void {
         // The viewer points into the response that is about to go.
         if (entry == self.current) self.viewer.setText("");
-        try entry.send(self.gpa, self.io);
+        try entry.send(self.gpa, self.io, .{ .variables = self.activeVariables(), .home = self.home });
     }
 
     fn cancel(self: *App) void {
@@ -733,7 +1028,8 @@ pub const App = struct {
     }
 
     fn field(self: *const App) Field {
-        return @enumFromInt(self.focus.index);
+        if (self.focus.index < 4) return @enumFromInt(self.focus.index);
+        return if (self.editedMethod() == .GRPC) .proto else .variables;
     }
 
     fn editedMethod(self: *const App) request.Method {
@@ -741,13 +1037,18 @@ pub const App = struct {
     }
 
     fn syncFocus(self: *App) void {
-        self.focus.count = if (self.editedMethod() == .GRAPHQL) 5 else 4;
-        const editing = self.view_kind == .request;
+        self.focus.count = switch (self.editedMethod()) {
+            .GRAPHQL, .GRPC => 5,
+            else => 4,
+        };
+        const editing = self.view_kind == .request and self.auth_form == null;
         self.method.focused = editing and self.field() == .method;
         self.url.focused = editing and self.field() == .url;
         self.headers.focused = editing and self.field() == .headers;
         self.body.focused = editing and self.field() == .body;
         self.variables.focused = editing and self.field() == .variables;
+        self.proto.focused = editing and self.field() == .proto;
+        self.environment_text.focused = self.view_kind == .environment;
     }
 
     // --- view -------------------------------------------------------------
@@ -777,6 +1078,8 @@ pub const App = struct {
             .requests => self.viewRequests(content, buf),
             .request => self.viewEditor(frame, content),
             .response => self.viewResponse(content, buf),
+            .environments => self.viewEnvironments(content, buf),
+            .environment => self.viewEnvironment(frame, content),
         }
 
         const path: []const []const u8 = switch (self.view_kind) {
@@ -784,6 +1087,8 @@ pub const App = struct {
             .requests => &.{ "collections", "requests" },
             .request => &.{ "collections", "requests", "request" },
             .response => &.{ "collections", "requests", "response" },
+            .environments => &.{ "collections", "requests", "environments" },
+            .environment => &.{ "collections", "requests", "environments", "environment" },
         };
         (zui.Breadcrumbs{ .items = path, .style = theme.crumb, .active_style = theme.crumb_active })
             .render(.init(0, area.height - 2, area.width, 1), buf);
@@ -798,6 +1103,7 @@ pub const App = struct {
         }
 
         self.viewConfirm(area, buf);
+        if (self.auth_form) |*form| form.render(frame);
     }
 
     fn hints(self: *const App) []const zui.Hint {
@@ -815,18 +1121,22 @@ pub const App = struct {
                 .{ .key = "n", .description = "New" },
                 .{ .key = "e", .description = "Edit" },
                 .{ .key = "s", .description = "Send" },
+                .{ .key = "a", .description = "Auth" },
                 .{ .key = "d", .description = "Duplicate" },
                 .{ .key = "x", .description = "Cancel" },
                 .{ .key = "m", .description = "Move" },
+                .{ .key = "r", .description = "Rename" },
+                .{ .key = "v", .description = "Environments" },
                 .{ .key = "ctrl-d", .description = "Delete" },
                 .{ .key = "/", .description = "Filter" },
                 .{ .key = ":", .description = "Command" },
-                .{ .key = "esc", .description = "Collections" },
                 .{ .key = "ctrl-c", .description = "Quit" },
+                .{ .key = "esc", .description = "Collections" },
             },
             .request => &.{
                 .{ .key = "enter", .description = "Send from URL" },
                 .{ .key = "ctrl-r", .description = "Send" },
+                .{ .key = "ctrl-t", .description = "Auth" },
                 .{ .key = "tab", .description = "Next field" },
                 .{ .key = "esc", .description = "Back" },
                 .{ .key = "ctrl-c", .description = "Quit" },
@@ -836,10 +1146,25 @@ pub const App = struct {
                 .{ .key = "h", .description = "Body/Headers" },
                 .{ .key = "e", .description = "Edit" },
                 .{ .key = "s", .description = "Send again" },
+                .{ .key = "a", .description = "Auth" },
                 .{ .key = "x", .description = "Cancel" },
                 .{ .key = "g", .description = "Top" },
                 .{ .key = "shift-g", .description = "Bottom" },
                 .{ .key = ":", .description = "Command" },
+                .{ .key = "ctrl-c", .description = "Quit" },
+            },
+            .environments => &.{
+                .{ .key = "enter", .description = "Use" },
+                .{ .key = "n", .description = "New" },
+                .{ .key = "e", .description = "Edit" },
+                .{ .key = "r", .description = "Rename" },
+                .{ .key = "ctrl-d", .description = "Delete" },
+                .{ .key = "esc", .description = "Back" },
+                .{ .key = ":", .description = "Command" },
+                .{ .key = "ctrl-c", .description = "Quit" },
+            },
+            .environment => &.{
+                .{ .key = "esc", .description = "Save and go back" },
                 .{ .key = "ctrl-c", .description = "Quit" },
             },
         };
@@ -849,7 +1174,7 @@ pub const App = struct {
         var running: usize = 0;
         for (self.entries.items) |entry| running += @intFromBool(entry.status == .sending);
 
-        var bufs: [5][32]u8 = undefined;
+        var bufs: [4][32]u8 = undefined;
         var status: []const u8 = "n/a";
         var time: []const u8 = "n/a";
         var size: []const u8 = "n/a";
@@ -863,8 +1188,8 @@ pub const App = struct {
         (zui.KeyValues{
             .entries = &.{
                 .{ .label = "Magellan", .value = "v" ++ version },
-                .{ .label = "Requests", .value = std.fmt.bufPrint(&bufs[3], "{d}", .{self.entries.items.len}) catch "?" },
-                .{ .label = "Running", .value = std.fmt.bufPrint(&bufs[4], "{d}", .{running}) catch "?" },
+                .{ .label = "Env", .value = if (self.active) |env| env.file.name else "none" },
+                .{ .label = "Running", .value = std.fmt.bufPrint(&bufs[3], "{d}", .{running}) catch "?" },
                 .{ .label = "Status", .value = status },
                 .{ .label = "Time", .value = time },
                 .{ .label = "Size", .value = size },
@@ -892,7 +1217,8 @@ pub const App = struct {
             .icon = switch (self.prompt_mode) {
                 .command => "🧭> ",
                 .filter, .closed => "🔎> ",
-                .create => "New collection> ",
+                .create => if (self.view_kind == .environments) "New environment> " else "New collection> ",
+                .title => "Name this request> ",
                 .rename => "Rename to> ",
                 .move => "Move to collection> ",
             },
@@ -963,6 +1289,63 @@ pub const App = struct {
             }).render(.init(inner.x, inner.y + inner.height / 2, inner.width, 1), buf);
     }
 
+    fn viewEnvironments(self: *App, area: Rect, buf: *zui.Buffer) void {
+        var count_buf: [24]u8 = undefined;
+        const inner = panel(&.{
+            .{ .text = " environments", .style = theme.title },
+            .{ .text = std.fmt.bufPrint(&count_buf, "[{d}] ", .{self.environments.items.len}) catch "", .style = theme.title_count },
+        }, area, buf);
+        if (inner.height < 2) return;
+
+        const max_rows = 256;
+        const height: usize = @min(inner.height - 1, max_rows);
+        self.page = height;
+        const len = self.environments.items.len + 1;
+        const offset = self.environment_cursor -| (height - 1);
+        var numbers: [max_rows][24]u8 = undefined;
+        var cells: [max_rows][3][]const u8 = undefined;
+        var rows: [max_rows][]const []const u8 = undefined;
+        var styles: [max_rows]zui.Style = undefined;
+        const shown = @min(height, len - offset);
+        for (0..shown) |i| {
+            const env = if (offset + i == 0) null else self.environments.items[offset + i - 1];
+            const unsaved = if (env) |it| it.file.unsaved else false;
+            cells[i] = .{
+                if (env) |it| it.file.name else "none",
+                if (env) |it| std.fmt.bufPrint(&numbers[i], "{d}", .{it.variables.len}) catch "?" else "-",
+                if (unsaved) "Not saved" else if (env == self.active) "In use" else "",
+            };
+            rows[i] = &cells[i];
+            styles[i] = if (unsaved) theme.row_error else if (env == self.active) theme.row_sending else theme.row_ok;
+        }
+        const selected = self.environment_cursor - offset;
+        (zui.Table{
+            .header = &.{ "NAME", "VARIABLES", "STATE" },
+            .rows = rows[0..shown],
+            .row_styles = styles[0..shown],
+            .widths = &.{ .fill, .{ .length = 9 }, .{ .length = 10 } },
+            .selected = selected,
+            .header_style = theme.table_header,
+            .selected_style = theme.cursor(styles[selected]),
+        }).render(inner, buf);
+        if (self.environments.items.len == 0 and inner.height > 4)
+            (zui.Paragraph{
+                .content = "No environments yet. Press n to create one.",
+                .alignment = .center,
+                .style = theme.row_new,
+            }).render(.init(inner.x, inner.y + inner.height / 2, inner.width, 1), buf);
+    }
+
+    fn viewEnvironment(self: *App, frame: *zui.Frame, area: Rect) void {
+        const env = self.selectedEnvironment() orelse return;
+        const inner = panel(&.{
+            .{ .text = " environment(", .style = theme.title },
+            .{ .text = env.file.name, .style = theme.title_detail },
+            .{ .text = ") ", .style = theme.title },
+        }, area, frame.buffer);
+        if (!inner.isEmpty()) viewTextArea(&self.environment_text, frame, inner);
+    }
+
     fn viewRequests(self: *App, area: Rect, buf: *zui.Buffer) void {
         var count_buf: [24]u8 = undefined;
         const count = std.fmt.bufPrint(&count_buf, "[{d}] ", .{self.visible.items.len}) catch "";
@@ -972,6 +1355,9 @@ pub const App = struct {
             .{ .text = if (self.scope) |c| c.name else "all", .style = theme.title_detail },
             .{ .text = ")", .style = theme.title },
             .{ .text = count, .style = theme.title_count },
+            // Where requests go matters most, so it is here on small screens too.
+            .{ .text = if (self.active) |env| env.file.name else "", .style = theme.title_filter },
+            .{ .text = if (self.active != null) " " else "" },
             .{ .text = if (filter.len > 0) "</" else "", .style = theme.title_filter },
             .{ .text = filter, .style = theme.title_filter },
             .{ .text = if (filter.len > 0) "> " else "", .style = theme.title_filter },
@@ -997,23 +1383,40 @@ pub const App = struct {
         self.offset = @min(self.offset, self.visible.items.len -| height);
 
         var text: [max_rows][4][24]u8 = undefined;
-        var cells: [max_rows][7][]const u8 = undefined;
+        var cells: [max_rows][8][]const u8 = undefined;
         var rows: [max_rows][]const []const u8 = undefined;
         var styles: [max_rows]zui.Style = undefined;
         const shown = self.visible.items[self.offset..@min(self.offset + height, self.visible.items.len)];
         // The URL tells rows apart, so narrow screens give it the space.
         const wide = inner.width >= 76;
-        const last: usize = if (wide) 7 else 4;
-        const first: usize = if (inner.width >= 98 and self.scope == null and self.collections.items.len > 0) 0 else 1;
-        const header = [_][]const u8{ "COLLECTION", "METHOD", "URL", "STATUS", "TIME", "SIZE", "AGE" };
-        const widths = [_]zui.Constraint{
-            .{ .length = 14 }, .{ .length = 8 }, .fill, .{ .length = 9 }, .{ .length = 8 }, .{ .length = 9 }, .{ .length = 4 },
+        const named = for (self.visible.items) |entry| {
+            if (entry.name.len > 0) break true;
+        } else false;
+        const grouped = self.scope == null and self.collections.items.len > 0;
+        const columns = [8]bool{
+            grouped and inner.width >= @as(u16, if (named) 120 else 98),
+            named and inner.width >= 98,
+            true,
+            true,
+            true,
+            wide,
+            wide,
+            wide,
         };
+        const header = [8][]const u8{ "COLLECTION", "NAME", "METHOD", "URL", "STATUS", "TIME", "SIZE", "AGE" };
+        const widths = [8]zui.Constraint{
+            .{ .length = 14 }, .{ .length = 24 }, .{ .length = 8 }, .fill, .{ .length = 9 }, .{ .length = 8 }, .{ .length = 9 }, .{ .length = 4 },
+        };
+        var shown_header: [8][]const u8 = undefined;
+        var shown_widths: [8]zui.Constraint = undefined;
+        const count_shown = pick([]const u8, &columns, &header, &shown_header);
+        _ = pick(zui.Constraint, &columns, &widths, &shown_widths);
         const now: std.Io.Timestamp = .now(self.io, .awake);
         for (shown, 0..) |entry, i| {
             const response = entry.response();
-            cells[i] = .{
+            const all = [8][]const u8{
                 if (entry.collection) |c| c.name else "-",
+                if (entry.name.len > 0) entry.name else "-",
                 @tagName(entry.method),
                 if (entry.url.len > 0) entry.url else "(no URL)",
                 entry.statusText(&text[i][0]),
@@ -1021,19 +1424,29 @@ pub const App = struct {
                 if (response) |r| std.fmt.bufPrint(&text[i][2], "{Bi:.1}", .{r.body.len}) catch "?" else "-",
                 if (entry.sent_at) |at| age(&text[i][3], @divTrunc(at.durationTo(now).toMilliseconds(), 1000)) else "-",
             };
-            rows[i] = cells[i][first..last];
+            rows[i] = cells[i][0..pick([]const u8, &columns, &all, &cells[i])];
             styles[i] = rowStyle(entry);
         }
         const selected = self.cursor - self.offset;
         (zui.Table{
-            .header = header[first..last],
+            .header = shown_header[0..count_shown],
             .rows = rows[0..shown.len],
             .row_styles = styles[0..shown.len],
-            .widths = widths[first..last],
+            .widths = shown_widths[0..count_shown],
             .selected = selected,
             .header_style = theme.table_header,
             .selected_style = theme.cursor(styles[selected]),
         }).render(inner, buf);
+    }
+
+    /// Copies the columns that are on, and returns how many there are.
+    fn pick(comptime T: type, on: *const [8]bool, from: *const [8]T, to: *[8]T) usize {
+        var n: usize = 0;
+        for (on, from) |keep, item| if (keep) {
+            to[n] = item;
+            n += 1;
+        };
+        return n;
     }
 
     fn rowStyle(entry: *const Entry) zui.Style {
@@ -1060,7 +1473,14 @@ pub const App = struct {
         const rest = Rect.init(area.x, area.y + 3, area.width, area.height - 3);
         const method = self.editedMethod();
         const left, const body_area = split(rest, area.width >= 80);
-        const headers_area, const variables_area = if (method == .GRAPHQL) split(left, false) else .{ left, null };
+        const headers_area, const extra_area = switch (method) {
+            .GRAPHQL => split(left, false),
+            .GRPC => .{
+                Rect.init(left.x, left.y, left.width, left.height -| 3),
+                Rect.init(left.x, left.bottom() -| 3, left.width, @min(3, left.height)),
+            },
+            else => .{ left, null },
+        };
 
         self.url.placeholder, self.headers.placeholder, self.body.placeholder = switch (method) {
             .GRAPHQL => .{ "https://api.example.com/graphql", "Authorization: Bearer token", "{ users { name } }, or nothing to see the schema" },
@@ -1070,19 +1490,30 @@ pub const App = struct {
 
         self.method.render(self.fieldBox(.method, " method ", method_area, buf), buf);
 
-        const url_inner = self.fieldBox(.url, " url ", url_area, buf);
-        self.url.scrollToCursor(url_inner.width);
-        self.url.render(url_inner, buf);
-        if (self.url.focused) frame.setCursor(self.url.cursorPosition(url_inner));
+        const name = if (self.current) |entry| entry.name else "";
+        var name_buf: [170]u8 = undefined;
+        viewInput(&self.url, frame, self.fieldBox(.url, if (name.len == 0)
+            " url "
+        else
+            std.fmt.bufPrint(&name_buf, " {s} ", .{zui.text.truncate(name, 40)}) catch " url ", url_area, buf));
 
-        viewTextArea(&self.headers, frame, self.fieldBox(.headers, if (method == .GRPC) " metadata " else " headers ", headers_area, buf));
+        var title_buf: [64]u8 = undefined;
+        const headers_name = if (method == .GRPC) "metadata" else "headers";
+        const auth = if (self.current) |entry| entry.auth.type else .none;
+        const headers_title = (if (auth == .none)
+            std.fmt.bufPrint(&title_buf, " {s} ", .{headers_name})
+        else
+            std.fmt.bufPrint(&title_buf, " {s} + {s} ", .{ headers_name, auth.label() })) catch headers_name;
+        viewTextArea(&self.headers, frame, self.fieldBox(.headers, headers_title, headers_area, buf));
         viewTextArea(&self.body, frame, self.fieldBox(.body, switch (method) {
             .GRAPHQL => " query ",
             .GRPC => " message ",
             else => " body ",
         }, body_area, buf));
-        if (variables_area) |variables|
-            viewTextArea(&self.variables, frame, self.fieldBox(.variables, " variables ", variables, buf));
+        if (extra_area) |extra| if (method == .GRPC)
+            viewInput(&self.proto, frame, self.fieldBox(.proto, " .proto file ", extra, buf))
+        else
+            viewTextArea(&self.variables, frame, self.fieldBox(.variables, " variables ", extra, buf));
 
         // Last, so it sits on top of the other fields.
         self.method.popup_style = theme.border_focused;
@@ -1117,6 +1548,12 @@ pub const App = struct {
         return block.innerArea(area);
     }
 
+    fn viewInput(input: *zui.TextInput, frame: *zui.Frame, area: Rect) void {
+        input.scrollToCursor(area.width);
+        input.render(area, frame.buffer);
+        if (input.focused) frame.setCursor(input.cursorPosition(area));
+    }
+
     fn viewTextArea(editor: *zui.TextArea, frame: *zui.Frame, area: Rect) void {
         editor.scrollToCursor(area.height);
         editor.render(area, frame.buffer);
@@ -1135,6 +1572,8 @@ pub const App = struct {
             .{ .text = if (entry.reason.len > 0) " " else "" },
             .{ .text = entry.reason, .style = row.withBold() },
             .{ .text = "] ", .style = theme.title },
+            .{ .text = entry.name, .style = theme.title_detail },
+            .{ .text = if (entry.name.len > 0) " " else "" },
             .{ .text = entry.url, .style = theme.title_count },
             .{ .text = " " },
         }, area, buf);
@@ -1347,12 +1786,17 @@ test "a long table scrolls with the cursor" {
 }
 
 test "every view draws at every size" {
-    var app: App = .init(testing.allocator, testing.io);
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var app: App = undefined;
+    try testEnvironments(&app, tmp);
     defer app.deinit();
     var h = try Harness.init(testing.allocator, &app, 80, 24);
     defer h.deinit();
     try addRequests(&app, &.{ "one.test", "two.test" });
-    for ([_][]const u8{ ":coll\r", "\r", "/t", "\r\x04", "\r:", "resp\r", "e", "\x1b[Z\r" }) |keys| {
+    try app.open(.{ .method = .GRPC, .url = "a", .name = "Named", .auth = .{ .type = .aws } });
+    _ = app.update(.{ .key = .{ .code = .escape } });
+    for ([_][]const u8{ "ge", "\x1b", "Ge", "\x1b", "a", "\x1b", "v", "nx\r", "a = 1", "\x1b", "\x04", "\r", "\rg", ":coll\r", "\r", "/t", "\r\x04", "\r:", "resp\r", "a", "\x1b", "e", "\x14\x1b[Z\x1b[C", "\x1b", "\x1b[Z\r" }) |keys| {
         try h.send(keys);
         var w: u16 = 1;
         while (w < 140) : (w += 9) {
@@ -1525,7 +1969,7 @@ test "messages go away and prompts close" {
 }
 
 test "ctrl-c quits from every view" {
-    for ([_][]const u8{ "", "n", ":", "/x", "\x04", "e", ":resp\r" }) |keys| {
+    for ([_][]const u8{ "", "n", ":", "/x", "\x04", "e", ":resp\r", "a", "e\x14", "v", "r" }) |keys| {
         var app: App = .init(testing.allocator, testing.io);
         defer app.deinit();
         var h = try Harness.init(testing.allocator, &app, 80, 24);
@@ -1759,4 +2203,265 @@ test "a gRPC request to something else explains the failure" {
     try h.send("\x12");
     try settle(&h);
     try h.expectVisible("The server does not speak HTTP/2");
+}
+
+test "a token is set up in a modal, hidden, saved and sent" {
+    var server: http.TestServer = undefined;
+    try server.start("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    defer server.stop();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var app: App = undefined;
+    try testApp(&app, tmp);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    var url_buffer: [64]u8 = undefined;
+    try h.send("n");
+    try h.send(server.url(&url_buffer));
+    try h.send("\x14");
+    try h.expectVisible("Bearer token");
+    try h.send("\r");
+    try h.expectVisible("Enter a token");
+    try h.send("hunter2");
+    try h.expectNotVisible("hunter2");
+    try h.expectVisible("•••••••");
+    try h.send("\x0f");
+    try h.expectVisible("hunter2");
+    try h.send("\r");
+    try testing.expectEqual(null, app.auth_form);
+    // What was typed in the editor is kept, and the token stays out of sight.
+    try h.expectVisible("127.0.0.1:");
+    try h.expectVisible("headers + Bearer token");
+    try h.expectNotVisible("hunter2");
+
+    _ = h.press(.escape);
+    try h.send("mapi\r");
+    var buf: [1024]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try readFile(tmp, "api.json", &buf), "\"secret\": \"hunter2\"") != null);
+    try h.send("s");
+    try settle(&h);
+    try testing.expect(std.mem.indexOf(u8, server.request(), "authorization: Bearer hunter2\r\n") != null);
+}
+
+test "the auth modal switches type, cancels and removes" {
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try h.send("a");
+    try testing.expectEqual(null, app.auth_form);
+    try addRequests(&app, &.{"one.test"});
+    // Shift-Tab to the type, then right to Basic.
+    try h.send("a\x1b[Z\x1b[C\tann\tpw");
+    try h.expectVisible("Password");
+    try h.send("\r");
+    const entry = app.current.?;
+    try testing.expectEqual(.basic, entry.auth.type);
+    try testing.expectEqualStrings("ann", entry.auth.name);
+    try testing.expectEqualStrings("pw", entry.auth.secret);
+
+    try h.send("axyz");
+    _ = h.press(.escape);
+    try testing.expectEqualStrings("ann", entry.auth.name);
+
+    // Left twice from Basic is None.
+    try h.send(":auth\r\x1b[Z\x1b[D\x1b[D\r");
+    try testing.expectEqual(.none, entry.auth.type);
+    try testing.expectEqualStrings("", entry.auth.secret);
+}
+
+/// An app with its environments in `tmp`, as after a restart.
+fn testEnvironments(app: *App, tmp: std.testing.TmpDir) !void {
+    app.* = .init(testing.allocator, testing.io);
+    errdefer app.deinit();
+    try app.loadEnvironments(try collection.testStorage(tmp));
+}
+
+test "an environment fills in requests and is remembered" {
+    var server: http.TestServer = undefined;
+    try server.start("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    defer server.stop();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    {
+        var app: App = undefined;
+        try testEnvironments(&app, tmp);
+        defer app.deinit();
+        var h = try Harness.init(testing.allocator, &app, 120, 30);
+        defer h.deinit();
+        try h.expectVisible("none");
+        try addRequests(&app, &.{"{{base}}"});
+        try h.send("s");
+        try h.expectVisible("{{base}} has no value. Pick an environment");
+
+        try h.send("v");
+        try h.expectVisible("No environments yet");
+        try h.send("nstaging\r");
+        try h.expectVisible("environment(staging)");
+        try h.send("oops");
+        _ = h.press(.escape);
+        try h.expectVisible("as name = value");
+        try testing.expectEqual(.environment, app.view_kind);
+        try h.send("\x15\x7f\x7f\x7f\x7fbase = ");
+        _ = h.press(.escape);
+        try h.send("\r");
+        try h.expectVisible("Using staging.");
+        try h.send("s");
+        try h.expectVisible("{{base}} has no value in staging.");
+
+        var url_buffer: [64]u8 = undefined;
+        // The cursor starts on a line of its own, below the last variable.
+        try h.send(":env\re\x7f");
+        try h.send(server.url(&url_buffer));
+        // Quitting saves an open edit.
+        try h.send("\x03");
+        try h.expectQuit();
+    }
+    var app: App = undefined;
+    try testEnvironments(&app, tmp);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try h.expectVisible("requests(all)[0] staging");
+    try addRequests(&app, &.{"{{base}}"});
+    try h.send("s");
+    try settle(&h);
+    try testing.expectEqual(200, app.current.?.response().?.status);
+    // The request itself keeps the variable.
+    try testing.expectEqualStrings("{{base}}", app.current.?.url);
+
+    try h.send("v");
+    try h.expectVisible("In use");
+    try h.send("r\x15STAGING\r");
+    try testing.expectEqualStrings("STAGING", app.active.?.file.name);
+    try h.send("nnone\r");
+    try h.expectVisible("Pick a name");
+    try h.send("\x04");
+    try h.expectVisible("Delete this environment and its 1 variable?");
+    try h.send("\t\r");
+    try testing.expectEqual(null, app.active);
+    try testing.expectEqual(0, app.environments.items.len);
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("", try readFile(tmp, "active", &buf));
+}
+
+test "a mistake in an environment is not lost by quitting" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var app: App = undefined;
+    try testEnvironments(&app, tmp);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try h.send("vndev\ra = 1\rb\x03");
+    try h.expectStillRunning();
+    try h.expectVisible("Quit again to lose it.");
+    try h.send("\x03");
+    try h.expectQuit();
+}
+
+test "an environment changed elsewhere is kept" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var app: App = undefined;
+    try testEnvironments(&app, tmp);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try h.send("vndev\ra = 1");
+    const theirs = "{\"variables\": {\"a\": \"2\"}}";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "dev.json", .data = theirs });
+    _ = h.press(.escape);
+    try h.expectVisible("changed outside Magellan");
+    try h.expectVisible("Not saved");
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(theirs, try readFile(tmp, "dev.json", &buf));
+}
+
+test "a request can be named, found by its name and unnamed" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var app: App = undefined;
+    try testApp(&app, tmp);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 140, 30);
+    defer h.deinit();
+    try addRequests(&app, &.{ "one.test", "two.test" });
+    try h.expectNotVisible("NAME");
+    try h.send("grList users\rmapi\r");
+    try h.expectVisible("NAME");
+    try h.expectVisible("COLLECTION");
+    try h.expectVisible("List users");
+    var buf: [1024]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, try readFile(tmp, "api.json", &buf), "\"name\": \"List users\"") != null);
+    try h.send("/list\r");
+    try h.expectVisible("requests(all)[1]");
+    // Editing keeps the name, and shows it.
+    try h.send("e/v2");
+    try h.expectVisible(" List users ");
+    _ = h.press(.escape);
+    try testing.expectEqualStrings("List users", app.current.?.name);
+    try testing.expectEqualStrings("one.test/v2", app.current.?.url);
+    try h.send("r\x15\r");
+    _ = h.press(.escape);
+    try h.expectNotVisible("NAME");
+    try testing.expectEqual(2, app.visible.items.len);
+}
+
+test "a gRPC request can point to a .proto file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "x.proto", .data = "package t; message M {} service Greeter { rpc Hello(M) returns (M); }" });
+    var home: [64]u8 = undefined;
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    app.home = try std.fmt.bufPrint(&home, ".zig-cache/tmp/{s}", .{&tmp.sub_path});
+    var h = try Harness.init(testing.allocator, &app, 140, 30);
+    defer h.deinit();
+    try app.open(.{ .method = .GRPC, .url = "localhost:1" });
+    _ = h.tick();
+    // URL, metadata, message, then the file.
+    try h.send("\t\t\t~/x.proto");
+    try h.expectVisible(".proto file");
+    try h.send("\x12");
+    try settle(&h);
+    try h.expectVisible("rpc Hello(t.M) returns (t.M);");
+    try testing.expectEqualStrings("~/x.proto", app.current.?.proto);
+    try h.send("e\t\t\tnope\x12");
+    try settle(&h);
+    try h.expectVisible("x.protonope does not exist.");
+}
+
+test "AWS keys are set up in the modal and sign the request" {
+    var server: http.TestServer = undefined;
+    try server.start("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    defer server.stop();
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 80, 12);
+    defer h.deinit();
+    var url_buffer: [64]u8 = undefined;
+    try addRequests(&app, &.{server.url(&url_buffer)});
+    // Left twice from bearer goes past None to the last type.
+    try h.send("a\x1b[Z\x1b[D\x1b[D");
+    try h.expectVisible("AWS signature");
+    try h.send("\tAKID\thunter2\ttemp\teu-de\r");
+    try h.expectVisible("Enter the region and the service");
+    try h.expectNotVisible("hunter2");
+    try h.expectNotVisible("temp ");
+    try h.send("\ts3\r");
+    try testing.expectEqual(null, app.auth_form);
+    try h.send("s");
+    try settle(&h);
+    const got = server.request();
+    try testing.expect(std.mem.indexOf(u8, got, "authorization: AWS4-HMAC-SHA256 Credential=AKID/") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "/eu-de/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature=") != null);
+    try testing.expect(std.mem.indexOf(u8, got, "x-amz-security-token: temp\r\n") != null);
+    try testing.expectEqual(1, std.mem.count(u8, got, "host: "));
+
+    // Another type leaves nothing of it behind.
+    try h.send("a\x1b[Z\x1b[C\x1b[C\tt\r");
+    try testing.expectEqual(.bearer, app.current.?.auth.type);
+    try testing.expectEqualStrings("", app.current.?.auth.region);
 }

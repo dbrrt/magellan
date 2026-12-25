@@ -4,6 +4,7 @@ const std = @import("std");
 const request = @import("request.zig");
 const http = @import("http.zig");
 const display = @import("display.zig");
+const Auth = @import("auth.zig").Auth;
 const Collection = @import("collection.zig").Collection;
 const Allocator = std.mem.Allocator;
 
@@ -14,6 +15,9 @@ pub const Entry = struct {
     headers: []const u8 = "",
     body: []const u8 = "",
     variables: []const u8 = "",
+    proto: []const u8 = "",
+    name: []const u8 = "",
+    auth: Auth = .{},
     /// Null for a request that is not saved anywhere.
     collection: ?*Collection = null,
 
@@ -45,41 +49,31 @@ pub const Entry = struct {
     }
 
     fn freeDraft(self: *Entry, gpa: Allocator) void {
-        gpa.free(self.url);
-        gpa.free(self.headers);
-        gpa.free(self.body);
-        gpa.free(self.variables);
+        inline for (request.Draft.texts) |field| gpa.free(@field(self, field));
+        self.auth.free(gpa);
     }
 
     /// Replaces the request. The last response is kept until the next send.
     pub fn set(self: *Entry, gpa: Allocator, new: request.Draft) !void {
-        const url = try gpa.dupe(u8, new.url);
-        errdefer gpa.free(url);
-        const headers = try gpa.dupe(u8, new.headers);
-        errdefer gpa.free(headers);
-        const body = try gpa.dupe(u8, new.body);
-        errdefer gpa.free(body);
-        const variables = try gpa.dupe(u8, new.variables);
+        var copy: request.Draft = .{ .url = "" };
+        errdefer inline for (request.Draft.texts) |field| gpa.free(@field(copy, field));
+        inline for (request.Draft.texts) |field| @field(copy, field) = try gpa.dupe(u8, @field(new, field));
+        const auth = try new.auth.dupe(gpa);
         self.freeDraft(gpa);
+        inline for (request.Draft.texts) |field| @field(self, field) = @field(copy, field);
         self.method = new.method;
-        self.url = url;
-        self.headers = headers;
-        self.body = body;
-        self.variables = variables;
+        self.auth = auth;
     }
 
     pub fn draft(self: *const Entry) request.Draft {
-        return .{
-            .method = self.method,
-            .url = self.url,
-            .headers = self.headers,
-            .body = self.body,
-            .variables = self.variables,
-        };
+        var result: request.Draft = .{ .method = self.method, .url = self.url, .auth = self.auth };
+        inline for (request.Draft.texts) |field| @field(result, field) = @field(self, field);
+        return result;
     }
 
     pub fn isBlank(self: *const Entry) bool {
-        return self.url.len == 0 and self.headers.len == 0 and self.body.len == 0 and self.variables.len == 0;
+        inline for (request.Draft.texts) |field| if (@field(self, field).len > 0) return false;
+        return self.auth.type == .none;
     }
 
     /// Drops the response, cancelling the request if it is running.
@@ -92,10 +86,10 @@ pub const Entry = struct {
         self.message = "";
     }
 
-    pub fn send(self: *Entry, gpa: Allocator, io: std.Io) !void {
+    pub fn send(self: *Entry, gpa: Allocator, io: std.Io, context: request.Context) !void {
         self.discard();
         self.sent_at = .now(io, .awake);
-        self.job = request.Job.start(gpa, io, self.draft()) catch |err| {
+        self.job = request.Job.start(gpa, io, self.draft(), context) catch |err| {
             self.fail(err);
             return err;
         };
@@ -161,14 +155,15 @@ pub const Entry = struct {
 const testing = std.testing;
 
 fn createEditAndFree(gpa: Allocator) !void {
-    const entry = try Entry.create(gpa, .{ .url = "a", .headers = "b: c", .body = "d", .variables = "e" });
+    const entry = try Entry.create(gpa, .{ .url = "a", .headers = "b: c", .body = "d", .variables = "e", .auth = .{ .type = .basic, .name = "u", .secret = "p" } });
     defer entry.destroy(gpa);
-    entry.set(gpa, .{ .method = .PUT, .url = "new", .headers = "x: y", .body = "z", .variables = "v" }) catch |err| {
+    entry.set(gpa, .{ .method = .PUT, .url = "new", .headers = "x: y", .body = "z", .variables = "v", .auth = .{ .type = .bearer, .secret = "t" } }) catch |err| {
         // A failed edit leaves the old request whole.
         try testing.expectEqualStrings("a", entry.url);
         try testing.expectEqualStrings("b: c", entry.headers);
         try testing.expectEqualStrings("d", entry.body);
         try testing.expectEqualStrings("e", entry.variables);
+        try testing.expectEqualStrings("p", entry.auth.secret);
         return err;
     };
     try testing.expectEqual(.PUT, entry.method);
@@ -194,7 +189,7 @@ test "status follows the request through failure, cancel and success" {
     try testing.expect(entry.isBlank());
     try testing.expectEqualStrings("-", entry.statusText(&buf));
 
-    try testing.expectError(error.MissingUrl, entry.send(testing.allocator, io));
+    try testing.expectError(error.MissingUrl, entry.send(testing.allocator, io, .{}));
     try testing.expectEqualStrings("Error", entry.statusText(&buf));
 
     var server: http.TestServer = undefined;
@@ -203,7 +198,7 @@ test "status follows the request through failure, cancel and success" {
         try server.start("");
         defer server.stop();
         try entry.set(testing.allocator, .{ .url = server.url(&url) });
-        try entry.send(testing.allocator, io);
+        try entry.send(testing.allocator, io, .{});
         try testing.expectEqualStrings("Sending", entry.statusText(&buf));
         entry.cancel();
         try testing.expectEqualStrings("Cancelled", entry.statusText(&buf));
@@ -212,7 +207,7 @@ test "status follows the request through failure, cancel and success" {
     try server.start("HTTP/1.1 418 Teapot\r\nContent-Length: 0\r\n\r\n");
     defer server.stop();
     try entry.set(testing.allocator, .{ .url = server.url(&url) });
-    try entry.send(testing.allocator, io);
+    try entry.send(testing.allocator, io, .{});
     for (0..500) |_| {
         if (entry.collect()) break;
         try io.sleep(.fromMilliseconds(5), .awake);

@@ -108,7 +108,7 @@ pub fn putInt(arena: Allocator, out: *Out, number: u32, value: u64) Allocator.Er
 }
 
 /// Numbered as in `FieldDescriptorProto.Type`.
-const Type = enum(u8) {
+pub const Type = enum(u8) {
     double = 1,
     float,
     int64,
@@ -200,8 +200,8 @@ pub const Message = struct {
     }
 };
 
-const EnumValue = struct { name: []const u8 = "", number: i32 = 0 };
-const Enum = struct { name: []const u8, values: []const EnumValue };
+pub const EnumValue = struct { name: []const u8 = "", number: i32 = 0 };
+pub const Enum = struct { name: []const u8, values: []const EnumValue };
 
 pub const Method = struct {
     name: []const u8 = "",
@@ -213,7 +213,7 @@ pub const Method = struct {
 
 pub const Service = struct { name: []const u8, methods: []const Method };
 
-/// The types from a set of descriptor files. Everything lives in `arena`.
+/// The types from a set of descriptor files, or from .proto files. Everything lives in `arena`.
 pub const Schema = struct {
     arena: Allocator,
     files: std.StringHashMapUnmanaged(void) = .empty,
@@ -263,8 +263,7 @@ pub const Schema = struct {
         const name = try self.qualified(scope, bytes);
         var fields: std.ArrayList(Field) = .empty;
         var oneofs: std.ArrayList([]const u8) = .empty;
-        const message = try self.arena.create(Message);
-        message.* = .{ .name = name, .known = .of(name) };
+        var message: Message = .{ .name = name };
         var it: WireReader = .init(bytes);
         while (try it.next()) |f| switch (f.number) {
             2 => try fields.append(self.arena, try self.readField(try f.bytes())),
@@ -276,11 +275,18 @@ pub const Schema = struct {
         };
         message.fields = fields.items;
         message.oneofs = oneofs.items;
+        try self.putMessage(message);
+    }
+
+    pub fn putMessage(self: *Schema, new: Message) DecodeError!void {
+        const message = try self.arena.create(Message);
+        message.* = new;
+        message.known = .of(new.name);
         // Reading and writing these rely on the usual fields being there.
         if (message.known == .wrapper and message.byNumber(1) == null) return error.InvalidProtobuf;
         if (message.map_entry and (message.byNumber(1) == null or message.byNumber(2) == null))
             return error.InvalidProtobuf;
-        try self.messages.put(self.arena, name, message);
+        try self.messages.put(self.arena, new.name, message);
     }
 
     fn readField(self: *Schema, bytes: []const u8) DecodeError!Field {
@@ -929,7 +935,7 @@ fn flag(bytes: []const u8, field_number: u32) DecodeError!bool {
     return false;
 }
 
-fn camel(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
+pub fn camel(arena: Allocator, name: []const u8) Allocator.Error![]const u8 {
     var out: Out = .empty;
     var upper = false;
     for (name) |c| {
