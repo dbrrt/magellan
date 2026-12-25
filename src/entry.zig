@@ -31,6 +31,8 @@ pub const Entry = struct {
     response_body: []const u8 = "",
     response_headers: []const u8 = "",
     reason: []const u8 = "",
+    /// Where the response came from, if a redirect was followed.
+    location: []const u8 = "",
 
     pub const Status = enum { new, sending, done, failed, cancelled };
 
@@ -83,6 +85,7 @@ pub const Entry = struct {
         self.response_body = "";
         self.response_headers = "";
         self.reason = "";
+        self.location = "";
         self.message = "";
     }
 
@@ -93,6 +96,18 @@ pub const Entry = struct {
             self.fail(err);
             return err;
         };
+        self.status = .sending;
+    }
+
+    /// Sends what the redirect in the response asks for. The response is only
+    /// dropped if that works, and the request itself stays as it was typed.
+    pub fn follow(self: *Entry, io: std.Io) !void {
+        if (self.status != .done) return error.NotARedirect;
+        const next = try self.job.?.follow();
+        self.discard();
+        self.job = next;
+        self.location = next.location;
+        self.sent_at = .now(io, .awake);
         self.status = .sending;
     }
 

@@ -40,6 +40,10 @@ const PromptMode = enum {
     move,
     /// Asks what to call a request.
     title,
+    /// Asks for a file name for a response.
+    save,
+    /// Looks for text in a response.
+    search,
 };
 
 const Command = enum { collections, requests, new, edit, environments, auth, response, send, quit };
@@ -98,6 +102,7 @@ pub const App = struct {
     // Response
     viewer: Viewer = .{},
     show_headers: bool = false,
+    search: zui.TextInput,
 
     prompt_mode: PromptMode = .closed,
     command: zui.TextInput,
@@ -136,6 +141,7 @@ pub const App = struct {
             .command = .init(gpa),
             .filter = .init(gpa),
             .name = .init(gpa),
+            .search = .init(gpa),
         };
         app.variables.placeholder = "{\"name\": \"value\"}";
         app.url.placeholder_style = theme.hint;
@@ -169,6 +175,7 @@ pub const App = struct {
         self.command.deinit();
         self.filter.deinit();
         self.name.deinit();
+        self.search.deinit();
         self.closeAuth();
         self.* = undefined;
     }
@@ -609,6 +616,7 @@ pub const App = struct {
 
     fn runName(self: *App, mode: PromptMode) !void {
         const name = std.mem.trim(u8, self.name.text(), " ");
+        if (mode == .save) return if (name.len > 0) self.saveResponse(name);
         if (mode == .title) {
             // Without a name, the request goes by its URL again.
             const entry = self.current orelse return;
@@ -671,7 +679,19 @@ pub const App = struct {
     }
 
     fn responseKey(self: *App, key: zui.Key) !void {
-        if (key.is(.escape)) return self.showRequests();
+        if (key.is(.escape)) return if (self.search.text().len > 0) self.search.clear() else self.showRequests();
+        if (key.matches('/', .{})) {
+            self.search.clear();
+            self.prompt_mode = .search;
+            return;
+        }
+        if (key.matches('n', .{})) return self.find(.next);
+        if (key.code == .char and key.code.char == 'N') return self.find(.previous);
+        if (key.matches('f', .{})) return self.follow();
+        if (key.matches('w', .{})) {
+            if (self.finishedResponse() == null) return self.flashError("There is no response to save.");
+            return self.askName(.save, "");
+        }
         if (key.matches('h', .{}) or key.is(.left) or key.is(.right)) {
             self.show_headers = !self.show_headers;
             return self.showResponse();
@@ -682,6 +702,50 @@ pub const App = struct {
         if (key.matches('x', .{})) return self.cancel();
         if (key.matches(':', .{})) return self.openCommand();
         _ = self.viewer.handleKey(key);
+    }
+
+    /// The response of the current request, if it has one.
+    fn finishedResponse(self: *const App) ?request.Response {
+        return (self.current orelse return null).response();
+    }
+
+    fn find(self: *App, direction: Viewer.Direction) void {
+        const needle = self.search.text();
+        if (needle.len == 0) return self.flashError("Press / to say what to look for.");
+        if (!self.viewer.find(needle, direction)) self.flashErrorFmt("Nothing matches {s}.", .{zui.text.truncate(needle, 60)});
+    }
+
+    fn follow(self: *App) !void {
+        const entry = self.current orelse return;
+        try entry.follow(self.io);
+        // The viewer pointed into the response that is gone now.
+        self.viewer.setText("");
+    }
+
+    /// Writes the body as it was received, not as it is shown.
+    fn saveResponse(self: *App, typed: []const u8) !void {
+        const response = self.finishedResponse() orelse return self.flashError("There is no response to save.");
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const path = try request.expandHome(arena.allocator(), typed, self.home);
+        self.writeNew(path, response.body) catch |err| return self.flashErrorFmt("Not saved. {s}", .{switch (err) {
+            error.PathAlreadyExists => "That file already exists.",
+            error.FileNotFound, error.NotDir => "That folder does not exist.",
+            else => collection.describe(err),
+        }});
+        self.flashInfoFmt("Saved {Bi:.1} to {s}.{s}", .{
+            response.body.len, zui.text.truncate(path, 120), if (response.truncated) " The rest was cut off." else "",
+        });
+    }
+
+    fn writeNew(self: *App, path: []const u8, bytes: []const u8) !void {
+        const dir = std.Io.Dir.cwd();
+        // Responses can hold tokens, so as with collections only the owner may
+        // read the file.
+        const file = try dir.createFile(self.io, path, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        defer file.close(self.io);
+        errdefer dir.deleteFile(self.io, path) catch {};
+        try file.writeStreamingAll(self.io, bytes);
     }
 
     fn promptKey(self: *App, key: zui.Key) !void {
@@ -695,6 +759,7 @@ pub const App = struct {
             switch (mode) {
                 .command => try self.runTyped(),
                 .filter => {},
+                .search => if (input.text().len > 0) self.find(.first),
                 else => try self.runName(mode),
             }
         } else if (key.is(.backspace) and input.text().len == 0) {
@@ -710,7 +775,8 @@ pub const App = struct {
         return switch (self.prompt_mode) {
             .command => &self.command,
             .filter, .closed => &self.filter,
-            .create, .rename, .move, .title => &self.name,
+            .create, .rename, .move, .title, .save => &self.name,
+            .search => &self.search,
         };
     }
 
@@ -999,6 +1065,7 @@ pub const App = struct {
     fn showView(self: *App, view_kind: View) void {
         self.view_kind = view_kind;
         self.show_headers = false;
+        self.search.clear();
         self.showResponse();
     }
 
@@ -1144,6 +1211,11 @@ pub const App = struct {
             .response => &.{
                 .{ .key = "esc", .description = "Back" },
                 .{ .key = "h", .description = "Body/Headers" },
+                .{ .key = "/", .description = "Search" },
+                .{ .key = "n", .description = "Next match" },
+                .{ .key = "shift-n", .description = "Previous match" },
+                .{ .key = "w", .description = "Save to a file" },
+                .{ .key = "f", .description = "Follow redirect" },
                 .{ .key = "e", .description = "Edit" },
                 .{ .key = "s", .description = "Send again" },
                 .{ .key = "a", .description = "Auth" },
@@ -1216,9 +1288,10 @@ pub const App = struct {
             .input = input,
             .icon = switch (self.prompt_mode) {
                 .command => "🧭> ",
-                .filter, .closed => "🔎> ",
+                .filter, .search, .closed => "🔎> ",
                 .create => if (self.view_kind == .environments) "New environment> " else "New collection> ",
                 .title => "Name this request> ",
+                .save => "Save the body to> ",
                 .rename => "Rename to> ",
                 .move => "Move to collection> ",
             },
@@ -1564,6 +1637,7 @@ pub const App = struct {
         const entry = self.current orelse return;
         var status_buf: [16]u8 = undefined;
         const row = rowStyle(entry);
+        const search = self.search.text();
         const inner = panel(&.{
             .{ .text = if (self.show_headers) " headers(" else " body(", .style = theme.title },
             .{ .text = @tagName(entry.method), .style = theme.title_detail },
@@ -1574,8 +1648,11 @@ pub const App = struct {
             .{ .text = "] ", .style = theme.title },
             .{ .text = entry.name, .style = theme.title_detail },
             .{ .text = if (entry.name.len > 0) " " else "" },
-            .{ .text = entry.url, .style = theme.title_count },
+            .{ .text = if (entry.location.len > 0) entry.location else entry.url, .style = theme.title_count },
             .{ .text = " " },
+            .{ .text = if (search.len > 0) "</" else "", .style = theme.title_filter },
+            .{ .text = search, .style = theme.title_filter },
+            .{ .text = if (search.len > 0) "> " else "", .style = theme.title_filter },
         }, area, buf);
         if (inner.isEmpty()) return;
 
@@ -1593,7 +1670,7 @@ pub const App = struct {
                     _ = buf.setString(inner.x, inner.y, "Out of memory.", inner.width, theme.flash_error);
                     return;
                 };
-                self.viewer.render(inner, buf);
+                self.viewer.render(inner, buf, search);
             },
         }
     }
@@ -1796,7 +1873,7 @@ test "every view draws at every size" {
     try addRequests(&app, &.{ "one.test", "two.test" });
     try app.open(.{ .method = .GRPC, .url = "a", .name = "Named", .auth = .{ .type = .aws } });
     _ = app.update(.{ .key = .{ .code = .escape } });
-    for ([_][]const u8{ "ge", "\x1b", "Ge", "\x1b", "a", "\x1b", "v", "nx\r", "a = 1", "\x1b", "\x04", "\r", "\rg", ":coll\r", "\r", "/t", "\r\x04", "\r:", "resp\r", "a", "\x1b", "e", "\x14\x1b[Z\x1b[C", "\x1b", "\x1b[Z\r" }) |keys| {
+    for ([_][]const u8{ "ge", "\x1b", "Ge", "\x1b", "a", "\x1b", "v", "nx\r", "a = 1", "\x1b", "\x04", "\r", "\rg", ":coll\r", "\r", "/t", "\r\x04", "\r:", "resp\r", "/x\r", "w", "\x1b", "\x1b", "a", "\x1b", "e", "\x14\x1b[Z\x1b[C", "\x1b", "\x1b[Z\r" }) |keys| {
         try h.send(keys);
         var w: u16 = 1;
         while (w < 140) : (w += 9) {
@@ -1905,6 +1982,92 @@ test "sending again from the response replaces it" {
     try settle(&h);
     try h.expectVisible("new");
     try testing.expectEqual(1, app.entries.items.len);
+}
+
+test "a response is searched and saved as it was received" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const body = "{\"id\":1,\"name\":\"Ada\",\"list\":[" ++ "0," ** 60 ++ "7],\"NAME\":2}";
+    var server: http.TestServer = undefined;
+    try server.start(std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+    defer server.stop();
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    var url: [64]u8 = undefined;
+    try h.send("n");
+    try h.send(server.url(&url));
+    try h.send("\r");
+    try h.send("w");
+    try h.expectVisible("There is no response to save.");
+    try settle(&h);
+
+    try h.send("n");
+    try h.expectVisible("Press / to say");
+    try h.send("/name\r");
+    try h.expectVisible("</name>");
+    try h.expectVisible("\"name\": \"Ada\"");
+    try h.send("n");
+    try h.expectVisible("\"NAME\": 2");
+    try h.expectNotVisible("\"Ada\"");
+    try h.send("N");
+    try h.expectVisible("\"Ada\"");
+    try h.send("/zzz\r");
+    try h.expectVisible("Nothing matches zzz.");
+    // Escape first ends the search, then goes back.
+    _ = h.press(.escape);
+    try testing.expectEqual(.response, app.view_kind);
+    try h.expectNotVisible("</zzz");
+
+    var path_buffer: [128]u8 = undefined;
+    app.home = try std.fmt.bufPrint(&path_buffer, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    try h.send("w~/out.json\r");
+    try h.expectVisible("Saved ");
+    var buf: [512]u8 = undefined;
+    try testing.expectEqualStrings(body, try readFile(tmp, "out.json", &buf));
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "mine", .data = "keep" });
+    try h.send("w~/mine\r");
+    try h.expectVisible("That file already exists.");
+    try testing.expectEqualStrings("keep", try readFile(tmp, "mine", &buf));
+    try h.send("w~/no/such\r");
+    try h.expectVisible("That folder does not exist.");
+    _ = h.press(.escape);
+    try testing.expectEqual(.requests, app.view_kind);
+}
+
+test "a redirect is followed on request and the request stays the same" {
+    var second: http.TestServer = undefined;
+    try second.start("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nhere");
+    defer second.stop();
+    var target: [64]u8 = undefined;
+    var reply: [160]u8 = undefined;
+    var first: http.TestServer = undefined;
+    try first.start(try std.fmt.bufPrint(&reply, "HTTP/1.1 302 Found\r\nLocation: http://{s}\r\nContent-Length: 0\r\n\r\n", .{second.url(&target)}));
+    defer first.stop();
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    var url: [64]u8 = undefined;
+    const typed = first.url(&url);
+    try h.send("n");
+    try h.send(typed);
+    try h.send("\tCookie: secret\x12");
+    try settle(&h);
+    try h.expectVisible("[302 Found]");
+    try h.send("f");
+    try settle(&h);
+    try h.expectVisible("[200 OK]");
+    try h.expectVisible("here");
+    try h.expectVisible(second.url(&target));
+    try testing.expect(std.mem.indexOf(u8, second.request(), "secret") == null);
+    try testing.expectEqualStrings(typed, app.current.?.url);
+
+    // Not a redirect any more, so the response stays.
+    try h.send("f");
+    try h.expectVisible("Only an HTTP redirect");
+    try h.expectVisible("here");
 }
 
 test "a failed connection explains itself" {

@@ -3,6 +3,7 @@
 const std = @import("std");
 const zui = @import("zui");
 const http = @import("http.zig");
+const theme = @import("theme.zig");
 const Allocator = std.mem.Allocator;
 
 /// Response bytes are untrusted: a raw escape sequence would reach the
@@ -120,6 +121,10 @@ pub const Viewer = struct {
     width: u16 = 0,
     height: u16 = 0,
     top: usize = 0,
+    /// Where in the text the match that was last jumped to starts.
+    match: ?usize = null,
+    /// The match has to be scrolled to once the lines are known.
+    reveal_match: bool = false,
 
     pub fn deinit(self: *Viewer, gpa: Allocator) void {
         self.lines.deinit(gpa);
@@ -131,6 +136,61 @@ pub const Viewer = struct {
         self.lines.clearRetainingCapacity();
         self.width = 0;
         self.top = 0;
+        self.match = null;
+        self.reveal_match = false;
+    }
+
+    pub const Direction = enum { first, next, previous };
+
+    /// Jumps to a match, ignoring case and going around at the ends. `first`
+    /// is the first one from the top of the screen. Returns whether there is one.
+    pub fn find(self: *Viewer, needle: []const u8, direction: Direction) bool {
+        if (needle.len == 0) return false;
+        const visible = if (self.lines.items.len > 0) self.offsetOf(self.top) else 0;
+        const found = switch (direction) {
+            .first => self.findFrom(visible, needle),
+            .next => self.findFrom(if (self.match) |at| at + 1 else visible, needle),
+            .previous => self.findBefore(self.match orelse visible, needle),
+        } orelse return false;
+        self.match = found;
+        self.reveal_match = true;
+        if (self.lines.items.len > 0) self.reveal();
+        return true;
+    }
+
+    fn findFrom(self: *const Viewer, from: usize, needle: []const u8) ?usize {
+        return std.ascii.indexOfIgnoreCasePos(self.text, @min(from, self.text.len), needle) orelse
+            std.ascii.indexOfIgnoreCase(self.text, needle);
+    }
+
+    fn findBefore(self: *const Viewer, before: usize, needle: []const u8) ?usize {
+        var last: ?usize = null;
+        var last_before: ?usize = null;
+        var from: usize = 0;
+        while (std.ascii.indexOfIgnoreCasePos(self.text, from, needle)) |at| : (from = at + 1) {
+            if (at < before) last_before = at;
+            last = at;
+        }
+        return last_before orelse last;
+    }
+
+    /// Where a line starts in the text. Every line is a part of it.
+    fn offsetOf(self: *const Viewer, line: usize) usize {
+        return @intFromPtr(self.lines.items[line].ptr) - @intFromPtr(self.text.ptr);
+    }
+
+    /// Scrolls to the match, unless it is on screen already.
+    fn reveal(self: *Viewer) void {
+        self.reveal_match = false;
+        const at = self.match orelse return;
+        var low: usize = 0;
+        var high = self.lines.items.len;
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            if (self.offsetOf(middle) <= at) low = middle else high = middle;
+        }
+        if (low < self.top or low >= self.top + self.height) self.top = low -| self.height / 2;
+        self.top = @min(self.top, self.maxTop());
     }
 
     pub fn layout(self: *Viewer, gpa: Allocator, width: u16, height: u16) !void {
@@ -154,6 +214,7 @@ pub const Viewer = struct {
             self.width = width;
         }
         self.top = @min(self.top, self.maxTop());
+        if (self.reveal_match) self.reveal();
     }
 
     fn maxTop(self: *const Viewer) usize {
@@ -183,10 +244,29 @@ pub const Viewer = struct {
         return true;
     }
 
-    pub fn render(self: *const Viewer, area: zui.Rect, buf: *zui.Buffer) void {
+    /// Draws the lines on screen, with every match of `needle` marked.
+    pub fn render(self: *const Viewer, area: zui.Rect, buf: *zui.Buffer, needle: []const u8) void {
         var y: u16 = 0;
         while (y < area.height and self.top + y < self.lines.items.len) : (y += 1) {
             _ = buf.setString(area.x, area.y + y, self.lines.items[self.top + y], area.width, .{});
+            if (needle.len > 0) self.markMatches(.init(area.x, area.y + y, area.width, 1), buf, needle, self.top + y);
+        }
+    }
+
+    fn markMatches(self: *const Viewer, area: zui.Rect, buf: *zui.Buffer, needle: []const u8, index: usize) void {
+        const line = self.lines.items[index];
+        const start = self.offsetOf(index);
+        const end = start + line.len;
+        // A match can begin on an earlier line and end on a later one.
+        const near = self.text[0..@min(end + needle.len - 1, self.text.len)];
+        var from = start -| (needle.len - 1);
+        while (std.ascii.indexOfIgnoreCasePos(near, from, needle)) |at| : (from = at + 1) {
+            const left = @max(at, start) - start;
+            const right = @min(at + needle.len, end) -| start;
+            if (left >= right) continue;
+            const x = zui.text.width(line[0..left]);
+            if (x >= area.width) continue;
+            _ = buf.setString(area.x + x, area.y, line[left..right], area.width - x, if (at == self.match) theme.match_current else theme.match);
         }
     }
 };
@@ -269,6 +349,45 @@ test "prettyJson handles bare values, nesting and existing whitespace" {
     // Indentation is capped, so deep nesting stays a sensible size.
     const deep = "[" ** 2000 ++ "]" ** 2000;
     try testing.expect((try prettyJson(a, deep)).len < 400_000);
+}
+
+test "searching goes around, ignores case and scrolls to the match" {
+    var v: Viewer = .{};
+    defer v.deinit(testing.allocator);
+    v.setText("Key\n1\n2\n3\nab key\n4\n5\nKEY");
+    // Before the first drawing there are no lines to scroll to yet.
+    try testing.expect(v.find("key", .previous));
+    try v.layout(testing.allocator, 5, 2);
+    try testing.expectEqual(7, v.top); // "ab key" takes two lines
+    const steps = [_]struct { Viewer.Direction, usize }{
+        .{ .next, 0 }, .{ .next, 13 }, .{ .next, 21 }, .{ .previous, 13 }, .{ .previous, 0 }, .{ .previous, 21 }, .{ .first, 21 },
+    };
+    for (steps) |step| {
+        try testing.expect(v.find("key", step[0]));
+        try testing.expectEqual(step[1], v.match.?);
+        const text = v.offsetOf(v.top);
+        const below = if (v.top + v.height < v.lines.items.len) v.offsetOf(v.top + v.height) else v.text.len;
+        try testing.expect(text <= step[1] and step[1] < below);
+    }
+    try testing.expect(!v.find("nope", .next));
+    try testing.expect(!v.find("", .next));
+    try testing.expectEqual(21, v.match.?);
+}
+
+test "matches are marked, also across wrapped lines" {
+    var v: Viewer = .{};
+    defer v.deinit(testing.allocator);
+    v.setText("日abcd\nx");
+    try v.layout(testing.allocator, 4, 3);
+    try testing.expectEqualStrings("cd", v.lines.items[1]);
+    try testing.expect(v.find("BC", .first));
+    const area: zui.Rect = .init(0, 0, 4, 3);
+    var buf = try zui.Buffer.init(testing.allocator, area);
+    defer buf.deinit();
+    v.render(area, &buf, "BC");
+    const marked = theme.match_current;
+    for ([_]struct { u16, u16, bool }{ .{ 2, 0, false }, .{ 3, 0, true }, .{ 0, 1, true }, .{ 1, 1, false }, .{ 0, 2, false } }) |cell|
+        try testing.expectEqual(cell[2], std.meta.eql(marked, buf.getCell(cell[0], cell[1]).style));
 }
 
 test "viewer keeps wide glyphs whole and answers every scroll key" {

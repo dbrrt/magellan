@@ -4,14 +4,24 @@ const App = @import("app.zig").App;
 const collection = @import("collection.zig");
 const bruno = @import("bruno.zig");
 const environment = @import("environment.zig");
+const request = @import("request.zig");
+const run = @import("run.zig");
+const vars = @import("variables.zig");
 
 const usage =
     \\Usage: magellan [url]
+    \\       magellan run <collection> [<request>] [--env <name>] [--var <name>=<value>]...
     \\       magellan import <folder> [--env <name>] [--var <name>=<value>]...
     \\
     \\An API client for your terminal.
     \\
     \\  -h, --help    Show this help
+    \\
+    \\run sends every request of a collection in order, without the UI. It exits
+    \\with 1 if one fails or its status is 400 or higher. Name a request, or give
+    \\its URL, to send only that one and write its body to standard output:
+    \\  --env <name>            Use this environment. Without it, none is used
+    \\  --var <name>=<value>    Set a variable, also over one in the environment
     \\
     \\import copies a Bruno collection and its environments:
     \\  --env <name>            Fill in this environment, instead of copying them all
@@ -27,6 +37,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len > 2 and std.mem.eql(u8, args[1], "import")) return importBruno(init, args[2..]);
+    if (args.len > 2 and std.mem.eql(u8, args[1], "run")) return runCollection(init, args[2..]);
 
     var app: App = .init(init.gpa, init.io);
     defer app.deinit();
@@ -54,6 +65,74 @@ pub fn main(init: std.process.Init) !void {
         },
         else => return err,
     };
+}
+
+fn runCollection(init: std.process.Init, args: []const [:0]const u8) !void {
+    const arena = init.arena.allocator();
+    var names: [2]?[]const u8 = .{ null, null };
+    var environment_name: ?[]const u8 = null;
+    var variables: std.ArrayList(vars.Variable) = .empty;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--env") or std.mem.eql(u8, arg, "--var")) {
+            i += 1;
+            if (i == args.len) fail("{s} needs a value", .{arg});
+            if (std.mem.eql(u8, arg, "--env")) {
+                environment_name = args[i];
+                continue;
+            }
+            const at = std.mem.indexOfScalar(u8, args[i], '=') orelse fail("--var needs <name>=<value>", .{});
+            const variable: vars.Variable = .{ .name = args[i][0..at], .value = args[i][at + 1 ..] };
+            vars.check(variable) catch fail("--var {s} has a name or value that cannot be used", .{variable.name});
+            try variables.append(arena, variable);
+        } else if (names[1] == null and !std.mem.startsWith(u8, arg, "-")) {
+            names[if (names[0] == null) 0 else 1] = arg;
+        } else {
+            std.debug.print("{s}", .{usage});
+            std.process.exit(2);
+        }
+    }
+
+    const wanted = names[0] orelse fail("name the collection to run", .{});
+    var storage = openStorage(init, "collections") orelse std.process.exit(1);
+    defer storage.close();
+    const from = try findFile(init, storage, wanted) orelse fail("there is no collection named {s}", .{wanted});
+    const drafts = storage.load(arena, from) catch |err| fail("cannot read the collection {s}: {t}", .{ from.name, err });
+    if (drafts.len == 0) fail("the collection {s} has no requests", .{from.name});
+
+    // The first variable with a name counts, so these go after --var.
+    if (environment_name) |name| {
+        var environments = openStorage(init, "environments") orelse std.process.exit(1);
+        defer environments.close();
+        const file = try findFile(init, environments, name) orelse fail("there is no environment named {s}", .{name});
+        const env = try environment.Environment.create(arena, file.name);
+        env.load(arena, environments) catch |err| fail("cannot read the environment {s}: {t}", .{ file.name, err });
+        try variables.appendSlice(arena, env.variables);
+    }
+    const context: request.Context = .{ .variables = variables.items, .home = init.environ_map.get("HOME") orelse "" };
+
+    var out_buffer: [4096]u8 = undefined;
+    var out = std.Io.File.stdout().writerStreaming(init.io, &out_buffer);
+    const succeeded = if (names[1]) |name| blk: {
+        const draft = run.find(drafts, name) catch |err| switch (err) {
+            error.NoSuchRequest => fail("{s} has no request with the name or URL {s}", .{ from.name, name }),
+            error.AmbiguousRequest => fail("{s} has several requests with the name or URL {s}", .{ from.name, name }),
+        };
+        var log_buffer: [1024]u8 = undefined;
+        var log = std.Io.File.stderr().writerStreaming(init.io, &log_buffer);
+        const readable = try std.Io.File.stdout().isTty(init.io);
+        break :blk try run.one(init.gpa, init.io, &out.interface, &log.interface, draft, context, readable);
+    } else try run.all(init.gpa, init.io, &out.interface, drafts, context) == 0;
+    if (!succeeded) std.process.exit(1);
+}
+
+/// A saved collection or environment, whatever the case of its name.
+fn findFile(init: std.process.Init, storage: collection.Storage, name: []const u8) !?*collection.Collection {
+    const arena = init.arena.allocator();
+    for (try storage.list(arena)) |found|
+        if (std.ascii.eqlIgnoreCase(found, name)) return try collection.Collection.create(arena, found);
+    return null;
 }
 
 fn importBruno(init: std.process.Init, args: []const [:0]const u8) !void {
@@ -165,6 +244,7 @@ test {
     _ = @import("proto.zig");
     _ = @import("variables.zig");
     _ = @import("bruno.zig");
+    _ = @import("run.zig");
     _ = @import("collection.zig");
     _ = @import("request.zig");
     _ = @import("http.zig");

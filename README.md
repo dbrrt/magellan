@@ -64,6 +64,9 @@ magellan https://api.github.com/zen
 # Copy a Bruno collection and its environments into Magellan
 magellan import path/to/collection
 
+# Send every request of a collection, without the UI
+magellan run my-api --env staging
+
 # List all available CLI options
 magellan --help
 ```
@@ -83,6 +86,9 @@ magellan --help
 | Cancel a running request | `x` | |
 | View the response | `enter` | Opens the editor if the request was never sent |
 | Switch between body and headers | `h` | In the response view |
+| Search a response | `/`text⏎ | `n` and `shift-n` jump to the next and previous match. `esc` ends the search |
+| Save a response body to a file | `w` | In the response view. An existing file is never replaced |
+| Follow a redirect | `f` | In the response view |
 | Move a request to a collection | `m` | Creates the collection if the name is new. `tab` completes |
 | Name a request | `r` | Leave it empty to remove the name |
 | Delete a request, collection or environment | `ctrl-d`, `delete` | Asks first |
@@ -147,11 +153,40 @@ An environment is a named set of variables. Write `{{base_url}}/users` in a requ
 
 ---
 
+## Running A Collection From A Script
+
+`magellan run <collection>` sends the saved requests one after the other and reports on each. It exits with 1 if any of them fails, or has a status of 400 or higher, so you can use it in CI.
+
+```
+$ magellan run my-api --env staging --var token=$TOKEN
+ok    200     41ms  GET      List users
+FAIL  500    112ms  POST     Create a user
+
+1 of 2 succeeded.
+```
+
+* Add the name of a request, or its URL as it is saved, to send only that one. Its body goes to standard output and the report to standard error: `magellan run my-api "List users" | jq .`
+* The environment you use in the UI is not picked up. Name one with `--env`, or requests with variables fail.
+* `--var name=value` sets a variable, also over one in the environment.
+* Redirects are not followed, and count as a success.
+* There is no time limit, so a server that never answers holds up the run. Use `timeout` if that matters.
+
+---
+
 ## Entering A Request
 
 * A URL without a scheme uses https, or http on localhost.
 * Headers go one per line, as `Name: value`.
 * A valid JSON body is sent as `application/json`, unless you set another content type.
+* Every method but HEAD can have a body. Some servers refuse one with a GET, so clear it if you change the method.
+
+### Redirects
+
+A redirect is shown as the server sent it. Press `f` in the response view to follow it. The request itself does not change, so `s` sends the original again.
+
+* The method and body are kept for 307 and 308. A 303, and a 301 or 302 after a POST, continue as a GET.
+* If the redirect leads to another host, port or scheme, your headers and credentials are not sent along. Only `Accept`, `Accept-Language`, `User-Agent`, `Accept-Encoding` and what describes the body are.
+* A redirect never carries an AWS signature, because it is only valid for the first URL.
 
 ### Authentication
 
@@ -184,9 +219,8 @@ Pick `GRPC` as the method, and write the address as `host:port/package.Service/M
 
 ## Known Issues
 
-* Responses are not saved. They are gone when you quit.
-* A redirect is shown as the server sent it. It is not followed.
-* Of the HTTP methods, only POST, PUT and PATCH can send a body.
+* Responses are gone when you quit, unless you save them to a file.
+* Only redirects of HTTP requests can be followed, not those of GraphQL.
 * A GraphQL query can hold only one operation. Subscriptions are not supported.
 * gRPC messages cannot be compressed.
 * A response body is cut off after 8 MiB.

@@ -122,7 +122,7 @@ const Prepared = union(enum) {
         draft.headers = try draft.auth.addToHeaders(arena, draft.headers);
         var prepared: Prepared = switch (draft.method) {
             .GRAPHQL => .{ .graphql = try graphql.prepare(arena, draft.url, draft.headers, draft.body, draft.variables) },
-            .GRPC => .{ .grpc = try grpc.prepare(arena, draft.url, draft.headers, draft.body, try filePath(arena, draft.proto, context.home)) },
+            .GRPC => .{ .grpc = try grpc.prepare(arena, draft.url, draft.headers, draft.body, try expandHome(arena, draft.proto, context.home)) },
             else => |method| .{ .http = try http.prepare(arena, .{
                 .method = method.toHttp(),
                 .url = draft.url,
@@ -137,13 +137,14 @@ const Prepared = union(enum) {
         }, draft.auth, now);
         return prepared;
     }
-
-    fn filePath(arena: Allocator, typed: []const u8, home: []const u8) ![]const u8 {
-        const path = std.mem.trim(u8, typed, " \t");
-        if (home.len == 0 or !std.mem.startsWith(u8, path, "~/")) return path;
-        return std.fs.path.join(arena, &.{ home, path[2..] });
-    }
 };
+
+/// A file name as typed, where `~/` stands for the home directory.
+pub fn expandHome(arena: Allocator, typed: []const u8, home: []const u8) ![]const u8 {
+    const path = std.mem.trim(u8, typed, " \t");
+    if (home.len == 0 or !std.mem.startsWith(u8, path, "~/")) return path;
+    return std.fs.path.join(arena, &.{ home, path[2..] });
+}
 
 /// A sentence for the user. Unlisted errors fall back to their name.
 pub fn describe(err: anyerror) []const u8 {
@@ -153,7 +154,8 @@ pub fn describe(err: anyerror) []const u8 {
         error.UnsupportedScheme => "Only http and https URLs are supported.",
         error.InvalidHeader => "Each header needs its own line, as Name: value.",
         error.ManagedHeader => "Content-Length and Transfer-Encoding are set for you. Remove them.",
-        error.BodyNotAllowed => "This method is sent without a body. Clear the body or pick POST, PUT or PATCH.",
+        error.BodyNotAllowed => "HEAD is sent without a body. Clear the body or pick another method.",
+        error.NotARedirect => "Only an HTTP redirect that names a location can be followed.",
         error.ConnectionRefused => "Connection refused. Is the server running?",
         error.UnknownHostName, error.NoAddressReturned => "Host not found.",
         error.NetworkUnreachable, error.HostUnreachable => "Host unreachable.",
@@ -201,10 +203,39 @@ pub const Job = struct {
     outcome: anyerror!Response = error.Pending,
     /// Says more about a failure than its error can. Lives in `arena`.
     detail: []const u8 = "",
+    /// Where a redirect led, if this follows one. Lives in `arena`.
+    location: []const u8 = "",
 
     pub fn start(gpa: Allocator, io: Io, draft: Draft, context: Context) !*Job {
+        const job = try create(gpa, io);
+        errdefer job.free();
+        const now = Io.Timestamp.now(io, .real).toSeconds();
+        job.request = try .init(job.arena.allocator(), draft, context, @intCast(@max(now, 0)));
+        job.future = try io.concurrent(run, .{job});
+        return job;
+    }
+
+    /// Sends the request that the redirect in this finished job asks for. The
+    /// new job does not need this one.
+    pub fn follow(job: *const Job) !*Job {
+        const response = try job.outcome;
+        const sent = switch (job.request) {
+            .http => |request| request,
+            else => return error.NotARedirect,
+        };
+        const next = try create(job.gpa, job.io);
+        errdefer next.free();
+        const arena = next.arena.allocator();
+        const request = try http.follow(arena, sent, response);
+        next.request = .{ .http = request };
+        next.location = try http.formatUrl(arena, request.uri);
+        next.future = try job.io.concurrent(run, .{next});
+        return next;
+    }
+
+    /// A job that is not running yet.
+    fn create(gpa: Allocator, io: Io) !*Job {
         const job = try gpa.create(Job);
-        errdefer gpa.destroy(job);
         job.* = .{
             .gpa = gpa,
             .io = io,
@@ -212,11 +243,17 @@ pub const Job = struct {
             .request = undefined,
             .future = undefined,
         };
-        errdefer job.arena.deinit();
-        const now = Io.Timestamp.now(io, .real).toSeconds();
-        job.request = try .init(job.arena.allocator(), draft, context, @intCast(@max(now, 0)));
-        job.future = try io.concurrent(run, .{job});
         return job;
+    }
+
+    fn free(job: *Job) void {
+        job.arena.deinit();
+        job.gpa.destroy(job);
+    }
+
+    /// Waits until the request is finished.
+    pub fn wait(job: *Job) void {
+        job.future.await(job.io);
     }
 
     fn run(job: *Job) void {
@@ -237,8 +274,7 @@ pub const Job = struct {
     /// including the response.
     pub fn destroy(job: *Job) void {
         job.future.cancel(job.io);
-        job.arena.deinit();
-        job.gpa.destroy(job);
+        job.free();
     }
 };
 

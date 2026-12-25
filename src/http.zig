@@ -64,7 +64,7 @@ pub const DraftError = error{
 /// Validates a draft. Everything returned lives in `arena`.
 pub fn prepare(arena: Allocator, draft: Draft) DraftError!Request {
     const uri = try parseUrl(arena, draft.url);
-    if (draft.body.len > 0 and !draft.method.requestHasBody()) return error.BodyNotAllowed;
+    if (draft.body.len > 0 and draft.method == .HEAD) return error.BodyNotAllowed;
 
     var standard: Client.Request.Headers = .{ .user_agent = .{ .override = "magellan" } };
     var extra: std.ArrayList(std.http.Header) = .empty;
@@ -158,15 +158,7 @@ pub fn parseUrl(arena: Allocator, typed: []const u8) DraftError!std.Uri {
     {
         try full.appendSlice(arena, if (isLoopback(trimmed)) "http://" else "https://");
     }
-    for (trimmed) |c| {
-        if (c < 0x20 or c == 0x7f) return error.InvalidUrl;
-        // Spaces and non-ASCII are typed as-is and go on the wire encoded.
-        if (c == ' ' or c >= 0x80) {
-            try full.print(arena, "%{X:0>2}", .{c});
-        } else {
-            try full.append(arena, c);
-        }
-    }
+    try appendEncoded(arena, &full, trimmed);
 
     const uri = std.Uri.parse(full.items) catch return error.InvalidUrl;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") and
@@ -174,6 +166,110 @@ pub fn parseUrl(arena: Allocator, typed: []const u8) DraftError!std.Uri {
     const host = uri.host orelse return error.InvalidUrl;
     if (host.isEmpty()) return error.InvalidUrl;
     return uri;
+}
+
+/// Spaces and non-ASCII are typed as-is and go on the wire encoded.
+fn appendEncoded(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) DraftError!void {
+    for (text) |c| {
+        if (c < 0x20 or c == 0x7f) return error.InvalidUrl;
+        if (c == ' ' or c >= 0x80) {
+            try out.print(arena, "%{X:0>2}", .{c});
+        } else {
+            try out.append(arena, c);
+        }
+    }
+}
+
+/// The request a redirect asks for. Everything returned lives in `arena`,
+/// apart from the request and response passed in.
+pub fn follow(arena: Allocator, request: Request, response: Response) (DraftError || error{NotARedirect})!Request {
+    switch (response.status) {
+        301, 302, 303, 307, 308 => {},
+        else => return error.NotARedirect,
+    }
+    const location = response.header("location") orelse return error.NotARedirect;
+    const uri = try resolve(arena, request.uri, location);
+
+    // As browsers do: 303 always asks for a GET, and so in practice do 301
+    // and 302 after a POST. 307 and 308 repeat the request.
+    const to_get = switch (response.status) {
+        303 => request.method != .HEAD,
+        301, 302 => request.method == .POST,
+        else => false,
+    };
+    // Any header can hold a key, so another server only gets the harmless
+    // ones. An AWS signature is only valid for the URL it was made for.
+    const trusted = sameOrigin(request.uri, uri) and !isAwsSigned(request);
+
+    var standard: Client.Request.Headers = if (trusted) request.standard else .{
+        .user_agent = request.standard.user_agent,
+        .accept_encoding = request.standard.accept_encoding,
+        .content_type = request.standard.content_type,
+    };
+    if (to_get) standard.content_type = .default;
+    inline for (std.meta.fields(Client.Request.Headers)) |field| switch (@field(standard, field.name)) {
+        .override => |value| @field(standard, field.name) = .{ .override = try arena.dupe(u8, value) },
+        else => {},
+    };
+
+    var extra: std.ArrayList(std.http.Header) = .empty;
+    for (request.extra) |h| {
+        const about_body = std.ascii.startsWithIgnoreCase(h.name, "content-");
+        const harmless = about_body or std.ascii.eqlIgnoreCase(h.name, "accept") or
+            std.ascii.eqlIgnoreCase(h.name, "accept-language");
+        if ((to_get and about_body) or (!trusted and !harmless)) continue;
+        try extra.append(arena, .{ .name = try arena.dupe(u8, h.name), .value = try arena.dupe(u8, h.value) });
+    }
+    return .{
+        .method = if (to_get) .GET else request.method,
+        .uri = uri,
+        .standard = standard,
+        .extra = extra.items,
+        .body = if (to_get) "" else try arena.dupe(u8, request.body),
+    };
+}
+
+/// Where a `Location` leads, which can be relative to the request.
+fn resolve(arena: Allocator, base: std.Uri, location: []const u8) DraftError!std.Uri {
+    for ([_][]const u8{ "http://", "https://" }) |scheme|
+        if (std.ascii.startsWithIgnoreCase(location, scheme)) return parseUrl(arena, location);
+    var text: std.ArrayList(u8) = .empty;
+    try appendEncoded(arena, &text, location);
+    const base_path = switch (base.path) {
+        .raw, .percent_encoded => |path| path.len,
+    };
+    const buffer = try arena.alloc(u8, text.items.len + base_path + text.items.len + 1);
+    @memcpy(buffer[0..text.items.len], text.items);
+    var rest = buffer;
+    const uri = std.Uri.resolveInPlace(base, text.items.len, &rest) catch return error.InvalidUrl;
+    return parseUrl(arena, try formatUrl(arena, uri));
+}
+
+pub fn formatUrl(arena: Allocator, uri: std.Uri) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(arena, "{f}", .{uri.fmt(.{
+        .scheme = true,
+        .authentication = true,
+        .authority = true,
+        .path = true,
+        .query = true,
+        .port = true,
+    })});
+}
+
+fn sameOrigin(a: std.Uri, b: std.Uri) bool {
+    return std.ascii.eqlIgnoreCase(a.scheme, b.scheme) and portOf(a) == portOf(b) and
+        std.ascii.eqlIgnoreCase(a.host.?.percent_encoded, b.host.?.percent_encoded); // parseUrl
+}
+
+fn portOf(uri: std.Uri) u16 {
+    return uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else 80;
+}
+
+fn isAwsSigned(request: Request) bool {
+    return switch (request.standard.authorization) {
+        .override => |value| std.mem.startsWith(u8, value, "AWS4-"),
+        else => false,
+    };
 }
 
 fn isLoopback(url: []const u8) bool {
@@ -187,18 +283,27 @@ fn isLoopback(url: []const u8) bool {
 
 /// Sends the request and reads the whole response into `arena`. `gpa` backs
 /// the connection and must be thread-safe. Redirects are returned, not
-/// followed, so the user sees what the server said.
+/// followed, so the user sees what the server said. See `follow`.
 pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request) !Response {
     const started: Io.Timestamp = .now(io, .awake);
 
     var client: Client = .{ .allocator = gpa, .io = io, .read_buffer_size = 64 * 1024 };
     defer client.deinit();
 
+    // The client refuses to send a body with methods that rarely have one. For
+    // those, the length is an ordinary header and the body goes after the head.
+    const unusual_body = request.body.len > 0 and !request.method.requestHasBody();
+    var length_buffer: [20]u8 = undefined;
+    const extra = if (!unusual_body) request.extra else try std.mem.concat(arena, std.http.Header, &.{
+        request.extra,
+        &.{.{ .name = "content-length", .value = std.fmt.bufPrint(&length_buffer, "{d}", .{request.body.len}) catch unreachable }},
+    });
+
     var req = try client.request(request.method, request.uri, .{
         .keep_alive = false,
         .redirect_behavior = .unhandled,
         .headers = request.standard,
-        .extra_headers = request.extra,
+        .extra_headers = extra,
     });
     defer {
         // Otherwise `deinit` drains the rest of a truncated body.
@@ -213,7 +318,9 @@ pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request) !Respons
         try body.end();
         try req.connection.?.flush();
     } else {
-        try req.sendBodiless();
+        try req.sendBodilessUnflushed();
+        try req.connection.?.writer().writeAll(request.body);
+        try req.connection.?.flush();
     }
 
     var response = try req.receiveHead(&.{});
@@ -323,7 +430,7 @@ test "bad drafts are refused" {
     try testing.expectError(error.InvalidHeader, testPrepare(&arena, .{ .url = url, .headers = "a b: v" }));
     try testing.expectError(error.InvalidHeader, testPrepare(&arena, .{ .url = url, .headers = "a: v\rx: y" }));
     try testing.expectError(error.ManagedHeader, testPrepare(&arena, .{ .url = url, .headers = "content-length: 3" }));
-    try testing.expectError(error.BodyNotAllowed, testPrepare(&arena, .{ .url = url, .body = "x" }));
+    try testing.expectError(error.BodyNotAllowed, testPrepare(&arena, .{ .method = .HEAD, .url = url, .body = "x" }));
 }
 
 test "default headers are replaced and JSON gets a content type" {
@@ -441,6 +548,96 @@ test "redirects are shown, not followed" {
     const r = try exchange(&arena, &server, .{ .url = "" });
     try testing.expectEqual(302, r.status);
     try testing.expectEqualStrings("http://127.0.0.1:1/", r.header("location").?);
+}
+
+test "GET, DELETE and OPTIONS can send a body" {
+    for ([_]Method{ .GET, .DELETE, .OPTIONS }) |method| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        var server: TestServer = undefined;
+        try server.start("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        defer server.stop();
+        const r = try exchange(&arena, &server, .{ .method = method, .url = "", .headers = "X-Key: k", .body = "{\"ids\":[1]}" });
+        try testing.expectEqualStrings("ok", r.body);
+        const got = server.request();
+        try testing.expect(std.mem.startsWith(u8, got, @tagName(method)));
+        try testing.expectEqual(1, std.mem.count(u8, got, "content-length: 11\r\n"));
+        try testing.expect(std.mem.indexOf(u8, got, "content-type: application/json\r\n") != null);
+        try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n{\"ids\":[1]}"));
+    }
+}
+
+fn redirect(arena: *std.heap.ArenaAllocator, status: u16, location: []const u8) Response {
+    const headers = arena.allocator().create([1]std.http.Header) catch @panic("OOM");
+    headers[0] = .{ .name = "Location", .value = location };
+    return .{ .status = status, .reason = "", .headers = headers, .body = "", .truncated = false, .elapsed_ms = 0 };
+}
+
+test "a redirect can be relative and only keeps the method when it should" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const cases = [_]struct { Method, u16, []const u8, Method, []const u8 }{
+        .{ .GET, 302, "/new?q=1", .GET, "https://a.test:8443/new?q=1" },
+        .{ .GET, 301, "sibling", .GET, "https://a.test:8443/v1/sibling" },
+        .{ .POST, 302, "../up me", .GET, "https://a.test:8443/up%20me" },
+        .{ .PUT, 303, "//b.test/x", .GET, "https://b.test/x" },
+        .{ .HEAD, 303, "/h", .HEAD, "https://a.test:8443/h" },
+        .{ .POST, 307, "http://b.test", .POST, "http://b.test/" },
+        .{ .DELETE, 308, "?p=2", .DELETE, "https://a.test:8443/v1/old?p=2" },
+    };
+    for (cases) |case| {
+        const has_body = case[0] != .HEAD and case[0] != .GET;
+        const sent = try testPrepare(&arena, .{ .method = case[0], .url = "https://a.test:8443/v1/old", .body = if (has_body) "{}" else "" });
+        const response = redirect(&arena, case[1], case[2]);
+        const next = try follow(arena.allocator(), sent, response);
+        try testing.expectEqual(case[3], next.method);
+        try testing.expectEqualStrings(case[4], try formatUrl(arena.allocator(), next.uri));
+        const keeps_body = has_body and case[3] == case[0];
+        try testing.expectEqualStrings(if (keeps_body) "{}" else "", next.body);
+        try testing.expectEqual(keeps_body, next.standard.content_type == .override);
+    }
+}
+
+test "a redirect to another server leaves the credentials behind" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const typed = "Authorization: Bearer t\nHost: h.test\nCookie: c\nX-Api-Key: k\nAccept: text/plain";
+    const sent = try testPrepare(&arena, .{ .url = "https://a.test/x", .headers = typed });
+    for ([_][]const u8{ "https://b.test/x", "http://a.test/x", "https://a.test:444/x" }) |location| {
+        const response = redirect(&arena, 302, location);
+        const next = try follow(arena.allocator(), sent, response);
+        try testing.expect(next.standard.authorization == .default and next.standard.host == .default);
+        try testing.expectEqual(1, next.extra.len);
+        try testing.expectEqualStrings("Accept", next.extra[0].name);
+    }
+    const response = redirect(&arena, 302, "https://A.test:443/y");
+    const same = try follow(arena.allocator(), sent, response);
+    try testing.expectEqualStrings("Bearer t", same.standard.authorization.override);
+    try testing.expectEqual(3, same.extra.len);
+
+    const signed = try testPrepare(&arena, .{ .url = "https://a.test/x", .headers = "Authorization: AWS4-HMAC-SHA256 x\nx-amz-date: 1" });
+    const unsigned = try follow(arena.allocator(), signed, response);
+    try testing.expect(unsigned.standard.authorization == .default);
+    try testing.expectEqual(0, unsigned.extra.len);
+}
+
+test "what is not a usable redirect is refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const sent = try testPrepare(&arena, .{ .url = "https://a.test/x" });
+    for ([_]struct { u16, []const u8, anyerror }{
+        .{ 200, "/x", error.NotARedirect },
+        .{ 304, "/x", error.NotARedirect },
+        .{ 302, "ftp://a.test/x", error.UnsupportedScheme },
+        .{ 302, "/a\x01b", error.InvalidUrl },
+        .{ 302, "https://", error.InvalidUrl },
+    }) |case| {
+        const response = redirect(&arena, case[0], case[1]);
+        try testing.expectError(case[2], follow(arena.allocator(), sent, response));
+    }
+    var bare = redirect(&arena, 302, "");
+    bare.headers = bare.headers[0..0];
+    try testing.expectError(error.NotARedirect, follow(arena.allocator(), sent, bare));
 }
 
 test "HEAD does not wait for a body" {

@@ -36,6 +36,8 @@ pub const crumb = badge(51);
 pub const crumb_active = badge(214);
 pub const prompt = fg(117);
 pub const hint = fg(240);
+pub const match = badge(230);
+pub const match_current = badge(214).withBold();
 pub const flash_info = fg(230);
 pub const flash_error = fg(202);
 
