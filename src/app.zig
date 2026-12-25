@@ -6,6 +6,7 @@ const zui = @import("zui");
 const request = @import("request.zig");
 const http = @import("http.zig");
 const graphql = @import("graphql.zig");
+const Workspace = @import("graphql_workspace.zig").Workspace;
 const theme = @import("theme.zig");
 const Entry = @import("entry.zig").Entry;
 const collection = @import("collection.zig");
@@ -28,8 +29,14 @@ const logo = @embedFile("logo");
 const logo_width = 37;
 const info_width = 32;
 const header_height = 6;
+/// A GraphQL request and its response need this much to be shown together.
+const workspace_width = 100;
+const workspace_height = 16;
+/// From here on the docs get a column of their own.
+const docs_width = 150;
 
-const View = enum { collections, requests, request, response, environments, environment };
+/// `docs` is the schema of a GraphQL server.
+const View = enum { collections, requests, request, response, docs, environments, environment };
 /// In tab order. Only GraphQL has variables and operations, and only gRPC a
 /// .proto file.
 const Field = enum { method, url, headers, body, variables, operation, proto };
@@ -47,9 +54,11 @@ const PromptMode = enum {
     save,
     /// Looks for text in a response.
     search,
+    /// Looks for a name in the docs.
+    lookup,
 };
 
-const Command = enum { collections, requests, new, edit, environments, auth, response, send, quit };
+const Command = enum { collections, requests, new, edit, environments, auth, response, docs, send, quit };
 const command_names = std.meta.fieldNames(Command);
 
 /// Idle ticks a message stays up, at the default 100 ms per tick.
@@ -105,6 +114,14 @@ pub const App = struct {
     variables: zui.TextArea,
     operation: zui.TextInput,
     proto: zui.TextInput,
+    gql: Workspace,
+    /// Off in tests with a server that answers only once.
+    fetches_schema: bool = true,
+    /// Whether the last screen had room for the GraphQL editor and the
+    /// response next to each other.
+    wide: bool = false,
+    /// Whether it had room for the docs as well.
+    docs_fit: bool = false,
 
     // Response
     viewer: Viewer = .{},
@@ -145,6 +162,7 @@ pub const App = struct {
             .variables = .init(gpa),
             .operation = .init(gpa),
             .proto = .init(gpa),
+            .gql = .init(gpa, io),
             .environment_text = .init(gpa),
             .command = .init(gpa),
             .filter = .init(gpa),
@@ -183,6 +201,7 @@ pub const App = struct {
         self.variables.deinit();
         self.operation.deinit();
         self.proto.deinit();
+        self.gql.deinit();
         self.environment_text.deinit();
         self.command.deinit();
         self.filter.deinit();
@@ -346,6 +365,7 @@ pub const App = struct {
         // even if that request finishes and stops matching the filter.
         if (self.view_kind == .requests and self.confirm == null and self.auth_form == null) self.refresh();
         self.syncFocus();
+        self.syncWorkspace();
         return if (self.quit) .quit else .none;
     }
 
@@ -368,6 +388,7 @@ pub const App = struct {
             .requests => try self.requestsKey(key),
             .request => try self.editorKey(key),
             .response => try self.responseKey(key),
+            .docs => try self.docsKey(key),
             .environments => try self.environmentsKey(key),
             .environment => try self.environmentKey(key),
         }
@@ -380,7 +401,7 @@ pub const App = struct {
             .delete => self.askDelete(),
             .enter => {
                 const entry = self.current orelse return;
-                if (entry.status == .new) try self.edit() else self.showView(.response);
+                if (entry.status == .new) try self.edit() else try self.showSaved(entry);
             },
             .char => |c| if (key.mods.ctrl) {
                 if (c == 'd') self.askDelete();
@@ -757,6 +778,16 @@ pub const App = struct {
     fn editorKey(self: *App, key: zui.Key) !void {
         if (key.matches('r', .{ .ctrl = true })) return self.sendEdited();
         if (key.matches('t', .{ .ctrl = true })) return self.openAuth();
+        if (key.matches('x', .{ .ctrl = true })) return self.cancel();
+        if (!self.method.open and self.editedMethod() == .GRAPHQL) {
+            if (key.matches('g', .{ .ctrl = true })) return self.openDocs();
+            if (self.field() == .body and try self.gql.queryKey(&self.body, key)) return;
+            if (self.workspace() and key.is(.tab) and !key.mods.shift and self.focus.isLast()) {
+                try self.store();
+                self.view_kind = .response;
+                return;
+            }
+        }
         if (self.method.open and self.method.handleKey(key)) return;
         if (key.is(.escape)) return self.showRequests();
         if (self.focus.handleKey(key)) return;
@@ -773,7 +804,77 @@ pub const App = struct {
         }
     }
 
+    fn openDocs(self: *App) !void {
+        // Everything outside the editor works with what is stored.
+        try self.store();
+        try self.gql.openDocs(&self.body);
+        self.view_kind = .docs;
+    }
+
+    fn docsKey(self: *App, key: zui.Key) !void {
+        if (key.is(.escape) or key.is(.backspace) or key.is(.left)) {
+            if (self.gql.docs.back() or !key.is(.escape)) return;
+            self.gql.show_docs = false;
+            return self.focusEditor(.body);
+        }
+        // The panel stays open next to the query.
+        if (key.is(.tab)) return self.focusEditor(.body);
+        if (key.matches('g', .{ .ctrl = true })) {
+            self.gql.show_docs = false;
+            return self.focusEditor(.body);
+        }
+        if (key.matches('r', .{ .ctrl = true })) return self.sendEdited();
+        if (key.matches('r', .{})) return self.gql.reload();
+        if (key.matches('/', .{})) {
+            self.prompt_mode = .lookup;
+            return;
+        }
+        if (key.matches('i', .{})) {
+            const name = try self.gql.insertPicked(&self.body);
+            try self.store();
+            return self.flashInfoFmt("Inserted {s}.", .{zui.text.truncate(name, 60)});
+        }
+        if (key.matches(':', .{})) return self.openCommand();
+        _ = try self.gql.docs.handleKey(key);
+    }
+
+    /// Goes back to the editor, which still has the text of this request.
+    fn focusEditor(self: *App, which: Field) void {
+        self.focus.set(@intFromEnum(which));
+        self.view_kind = .request;
+    }
+
+    /// Whether the GraphQL editor and the response are shown together.
+    fn workspace(self: *const App) bool {
+        return self.wide and self.editedMethod() == .GRAPHQL;
+    }
+
+    fn syncWorkspace(self: *App) void {
+        self.gql.collect();
+        const editing = self.view_kind == .request and self.field() == .body;
+        if (!editing) self.gql.closePopup();
+        switch (self.view_kind) {
+            .request, .response, .docs => {},
+            else => return,
+        }
+        if (self.editedMethod() != .GRAPHQL) return;
+        const entry = self.current orelse return;
+        const asks = self.view_kind == .docs or (self.view_kind == .request and switch (self.field()) {
+            .body, .variables, .operation => true,
+            // The URL and the headers may be half typed.
+            else => false,
+        });
+        if (asks and self.fetches_schema and self.auth_form == null)
+            self.gql.fetch(self.edited(entry), .{ .variables = self.activeVariables(), .home = self.home });
+        self.gql.check(self.body.text(), self.variables.text(), self.operation.text());
+    }
+
     fn responseKey(self: *App, key: zui.Key) !void {
+        if (self.workspace()) {
+            if (key.is(.tab)) return self.focusEditor(if (key.mods.shift) .operation else .method);
+            if (key.matches('e', .{})) return self.focusEditor(.body);
+            if (key.matches('g', .{ .ctrl = true })) return self.openDocs();
+        }
         if (key.is(.escape)) return if (self.search.text().len > 0) self.search.clear() else self.showRequests();
         if (key.matches('/', .{})) {
             self.search.clear();
@@ -853,7 +954,7 @@ pub const App = struct {
             self.prompt_mode = .closed;
             switch (mode) {
                 .command => try self.runTyped(),
-                .filter => {},
+                .filter, .lookup => {},
                 .search => if (input.text().len > 0) self.find(.first),
                 else => try self.runName(mode),
             }
@@ -872,6 +973,7 @@ pub const App = struct {
             .filter, .closed => &self.filter,
             .create, .rename, .move, .title, .save => &self.name,
             .search => &self.search,
+            .lookup => &self.gql.docs.search,
         };
     }
 
@@ -999,7 +1101,7 @@ pub const App = struct {
         if (typed.len == 0) return;
         const name = zui.Prompt.complete(typed, command_names) orelse typed;
         const command = std.meta.stringToEnum(Command, name) orelse
-            return self.flashError("No such command. Try collections, requests, new, edit, environments, auth, response, send or quit.");
+            return self.flashError("No such command. Try collections, requests, new, edit, environments, auth, response, docs, send or quit.");
         try self.run(command);
     }
 
@@ -1013,12 +1115,18 @@ pub const App = struct {
             .requests => try self.showRequests(),
             .new => try self.open(.{ .url = "" }),
             .quit => self.askQuit(),
-            .edit, .auth, .response, .send => {
+            .edit, .auth, .response, .docs, .send => {
                 const entry = self.current orelse return self.flashError("No request selected.");
                 switch (command) {
                     .edit => try self.edit(),
                     .auth => try self.openAuth(),
-                    .response => self.showView(.response),
+                    .response => try self.showSaved(entry),
+                    .docs => {
+                        if (entry.method != .GRAPHQL) return self.flashError("Only GraphQL requests have docs.");
+                        if (self.view_kind == .docs) return;
+                        try self.edit();
+                        try self.openDocs();
+                    },
                     .send => try self.send(entry),
                     else => unreachable,
                 }
@@ -1083,6 +1191,20 @@ pub const App = struct {
 
     fn edit(self: *App) !void {
         const entry = self.current orelse return;
+        try self.fillEditor(entry);
+        self.focus.set(@intFromEnum(Field.url));
+        self.showView(.request);
+    }
+
+    /// Shows the last response, with the request next to it for GraphQL.
+    fn showSaved(self: *App, entry: *Entry) !void {
+        try self.fillEditor(entry);
+        self.showView(.response);
+    }
+
+    fn fillEditor(self: *App, entry: *const Entry) !void {
+        self.gql.show_docs = false;
+        self.gql.closePopup();
         self.method.selected = @intFromEnum(entry.method);
         self.headers.scroll = 0;
         self.body.scroll = 0;
@@ -1093,8 +1215,6 @@ pub const App = struct {
         try self.variables.setText(entry.variables);
         try self.operation.setText(entry.operation);
         try self.proto.setText(entry.proto);
-        self.focus.set(@intFromEnum(Field.url));
-        self.view_kind = .request;
     }
 
     fn store(self: *App) !void {
@@ -1125,11 +1245,18 @@ pub const App = struct {
 
     fn sendEdited(self: *App) !void {
         self.method.closePopup();
+        self.gql.closePopup();
         try self.store();
         const entry = self.current orelse return;
         // A mistake keeps the editor open, with the reason below it.
         try self.send(entry);
-        self.showView(.response);
+        if (!self.workspace()) return self.showView(.response);
+        // The response is in view already, so writing goes on.
+        if (self.docsCoverResponse()) {
+            self.gql.show_docs = false;
+            if (self.view_kind == .docs) self.focusEditor(.body);
+        }
+        self.showView(self.view_kind);
     }
 
     fn send(self: *App, entry: *Entry) !void {
@@ -1151,9 +1278,10 @@ pub const App = struct {
     }
 
     fn showRequests(self: *App) !void {
-        if (self.view_kind == .request) {
-            try self.store();
-            if (self.current) |entry| if (entry.isBlank()) try self.remove(entry);
+        if (self.view_kind == .request) try self.store();
+        switch (self.view_kind) {
+            .request, .response, .docs => if (self.current) |entry| if (entry.isBlank()) try self.remove(entry),
+            else => {},
         }
         self.view_kind = .requests;
     }
@@ -1246,11 +1374,14 @@ pub const App = struct {
         }
 
         const content = Rect.init(0, top, area.width, area.height - top - 2);
+        self.wide = content.width >= workspace_width and content.height >= workspace_height;
+        self.docs_fit = content.width >= docs_width;
         switch (self.view_kind) {
             .collections => self.viewCollections(content, buf),
             .requests => self.viewRequests(content, buf),
             .request => self.viewEditor(frame, content),
-            .response => self.viewResponse(content, buf),
+            .response => if (self.workspace()) self.viewEditor(frame, content) else self.viewResponse(content, buf),
+            .docs => if (self.workspace()) self.viewEditor(frame, content) else self.viewDocs(content, buf),
             .environments => self.viewEnvironments(content, buf),
             .environment => self.viewEnvironment(frame, content),
         }
@@ -1260,6 +1391,7 @@ pub const App = struct {
             .requests => &.{ "collections", "requests" },
             .request => &.{ "collections", "requests", "request" },
             .response => &.{ "collections", "requests", "response" },
+            .docs => &.{ "collections", "requests", "request", "docs" },
             .environments => &.{ "collections", "requests", "environments" },
             .environment => &.{ "collections", "requests", "environments", "environment" },
         };
@@ -1306,7 +1438,16 @@ pub const App = struct {
                 .{ .key = "ctrl-c", .description = "Quit" },
                 .{ .key = "esc", .description = "Collections" },
             },
-            .request => &.{
+            .request => if (self.editedMethod() == .GRAPHQL) &.{
+                .{ .key = "ctrl-r", .description = "Send" },
+                .{ .key = "ctrl-x", .description = "Cancel" },
+                .{ .key = "ctrl-n", .description = "Suggest" },
+                .{ .key = "ctrl-g", .description = "Docs" },
+                .{ .key = "ctrl-t", .description = "Auth" },
+                .{ .key = "tab", .description = "Next field" },
+                .{ .key = "esc", .description = "Back" },
+                .{ .key = "ctrl-c", .description = "Quit" },
+            } else &.{
                 .{ .key = "enter", .description = "Send from URL" },
                 .{ .key = "ctrl-r", .description = "Send" },
                 .{ .key = "ctrl-t", .description = "Auth" },
@@ -1328,6 +1469,18 @@ pub const App = struct {
                 .{ .key = "x", .description = "Cancel" },
                 .{ .key = "g", .description = "Top" },
                 .{ .key = "shift-g", .description = "Bottom" },
+                .{ .key = ":", .description = "Command" },
+                .{ .key = "ctrl-c", .description = "Quit" },
+            },
+            .docs => &.{
+                .{ .key = "enter", .description = "Open" },
+                .{ .key = "esc", .description = "Back" },
+                .{ .key = "i", .description = "Insert in query" },
+                .{ .key = "/", .description = "Search" },
+                .{ .key = "r", .description = "Reload" },
+                .{ .key = "tab", .description = "To the query" },
+                .{ .key = "ctrl-g", .description = "Close" },
+                .{ .key = "ctrl-r", .description = "Send" },
                 .{ .key = ":", .description = "Command" },
                 .{ .key = "ctrl-c", .description = "Quit" },
             },
@@ -1394,7 +1547,7 @@ pub const App = struct {
             .input = input,
             .icon = switch (self.prompt_mode) {
                 .command => "🧭> ",
-                .filter, .search, .closed => "🔎> ",
+                .filter, .search, .lookup, .closed => "🔎> ",
                 .create => if (self.view_kind == .environments) "New environment> " else "New collection> ",
                 .title => "Name this request> ",
                 .save => "Save the body to> ",
@@ -1412,10 +1565,14 @@ pub const App = struct {
 
     /// Draws the bordered panel every view sits in and returns its inside.
     fn panel(spans: []const zui.Span, area: Rect, buf: *zui.Buffer) Rect {
+        return panelIn(theme.border, spans, area, buf);
+    }
+
+    fn panelIn(style: zui.Style, spans: []const zui.Span, area: Rect, buf: *zui.Buffer) Rect {
         const block: zui.Block = .{
             .title_spans = spans,
             .title_alignment = .center,
-            .style = theme.border,
+            .style = style,
         };
         block.render(area, buf);
         return block.innerArea(area);
@@ -1651,12 +1808,27 @@ pub const App = struct {
         const url_area = Rect.init(12, area.y, area.width - 12, 3);
         const rest = Rect.init(area.x, area.y + 3, area.width, area.height - 3);
         const method = self.editedMethod();
-        const left, const body_area = split(rest, area.width >= 80);
+        const together = self.workspace();
+        var left, var body_area = split(rest, area.width >= 80);
+        if (together) {
+            // The query is on the left, above the other fields.
+            const docs_apart = self.gql.show_docs and !self.docsCoverResponse();
+            const column = if (docs_apart) rest.width / 3 else rest.width / 2;
+            const lower = std.math.clamp(rest.height / 3, 4, 9) + 3;
+            body_area = .init(rest.x, rest.y, column, rest.height - lower);
+            left = .init(rest.x, body_area.bottom(), column, lower);
+            const side = Rect.init(rest.x + column, rest.y, rest.width - column, rest.height);
+            if (docs_apart) {
+                const response_area, const docs_area = split(side, true);
+                self.viewResponse(response_area, buf);
+                self.viewDocs(docs_area, buf);
+            } else if (self.gql.show_docs) self.viewDocs(side, buf) else self.viewResponse(side, buf);
+        }
         // The last field of GraphQL and gRPC takes one line.
         const has_line = method == .GRAPHQL or method == .GRPC;
         const upper = Rect.init(left.x, left.y, left.width, if (has_line) left.height -| 3 else left.height);
         const line_area = Rect.init(left.x, left.bottom() -| 3, left.width, @min(3, left.height));
-        const headers_area, const variables_area = if (method == .GRAPHQL) split(upper, false) else .{ upper, null };
+        const headers_area, const variables_area = if (method == .GRAPHQL) split(upper, together) else .{ upper, null };
 
         self.url.placeholder, self.headers.placeholder, self.body.placeholder = switch (method) {
             .GRAPHQL => .{ "https://api.example.com/graphql", "Authorization: Bearer token", "{ users { name } }, or nothing to see the schema" },
@@ -1681,11 +1853,12 @@ pub const App = struct {
         else
             std.fmt.bufPrint(&title_buf, " {s} + {s} ", .{ headers_name, auth.label() })) catch headers_name;
         viewTextArea(&self.headers, frame, self.fieldBox(.headers, headers_title, headers_area, buf));
-        viewTextArea(&self.body, frame, self.fieldBox(.body, switch (method) {
-            .GRAPHQL => " query ",
+        const body_inner = self.fieldBox(.body, switch (method) {
+            .GRAPHQL => self.gql.status(),
             .GRPC => " message ",
             else => " body ",
-        }, body_area, buf));
+        }, body_area, buf);
+        if (method == .GRAPHQL) self.gql.viewQuery(&self.body, frame, body_inner) else viewTextArea(&self.body, frame, body_inner);
         if (variables_area) |variables|
             viewTextArea(&self.variables, frame, self.fieldBox(.variables, " variables ", variables, buf));
         switch (method) {
@@ -1694,9 +1867,36 @@ pub const App = struct {
             else => {},
         }
 
-        // Last, so it sits on top of the other fields.
+        // Last, so they sit on top of the other fields.
+        if (method == .GRAPHQL) self.gql.viewPopup(&self.body, body_inner, area, buf);
         self.method.popup_style = theme.border_focused;
         self.method.renderPopup(self.method.popupArea(method_area, frame.area), buf);
+    }
+
+    /// Whether the docs are where the response would be.
+    fn docsCoverResponse(self: *const App) bool {
+        return self.gql.show_docs and !self.docs_fit;
+    }
+
+    fn viewDocs(self: *App, area: Rect, buf: *zui.Buffer) void {
+        var title_buf: [160]u8 = undefined;
+        const search = self.gql.docs.search.text();
+        const focused = self.view_kind == .docs;
+        const inner = panelIn(self.paneStyle(.docs), &.{
+            .{ .text = " docs(", .style = theme.title },
+            .{ .text = self.gql.docs.title(&title_buf), .style = theme.title_detail },
+            .{ .text = ") ", .style = theme.title },
+            .{ .text = if (search.len > 0) "</" else "", .style = theme.title_filter },
+            .{ .text = search, .style = theme.title_filter },
+            .{ .text = if (search.len > 0) "> " else "", .style = theme.title_filter },
+        }, area, buf);
+        if (!inner.isEmpty()) self.gql.viewDocs(inner, buf, focused);
+    }
+
+    /// The border of a view that can be next to others.
+    fn paneStyle(self: *const App, which: View) zui.Style {
+        if (!self.workspace()) return theme.border;
+        return if (self.view_kind == which) theme.border_focused else theme.border_idle;
     }
 
     /// Cuts an area in two, next to each other or one above the other.
@@ -1716,7 +1916,7 @@ pub const App = struct {
     }
 
     fn fieldBox(self: *const App, which: Field, title: []const u8, area: Rect, buf: *zui.Buffer) Rect {
-        const focused = self.field() == which;
+        const focused = self.view_kind == .request and self.field() == which;
         const block: zui.Block = .{
             .title = title,
             .title_alignment = .center,
@@ -1744,7 +1944,7 @@ pub const App = struct {
         var status_buf: [16]u8 = undefined;
         const row = rowStyle(entry);
         const search = self.search.text();
-        const inner = panel(&.{
+        const inner = panelIn(self.paneStyle(.response), &.{
             .{ .text = if (self.show_headers) " headers(" else " body(", .style = theme.title },
             .{ .text = @tagName(entry.method), .style = theme.title_detail },
             .{ .text = ")[", .style = theme.title },
@@ -1762,16 +1962,24 @@ pub const App = struct {
         }, area, buf);
         if (inner.isEmpty()) return;
 
+        // The keys of the response only work while it has the focus.
+        const focused = self.view_kind == .response;
         switch (entry.status) {
-            .new => _ = buf.setString(inner.x, inner.y, "Not sent yet. Press s to send.", inner.width, theme.row_new),
-            .cancelled => _ = buf.setString(inner.x, inner.y, "Cancelled. Press s to send again.", inner.width, theme.row_new),
+            .new => _ = buf.setString(inner.x, inner.y, if (focused) "Not sent yet. Press s to send." else "Not sent yet. Press ctrl-r to send.", inner.width, theme.row_new),
+            .cancelled => _ = buf.setString(inner.x, inner.y, if (focused) "Cancelled. Press s to send again." else "Cancelled. Press ctrl-r to send again.", inner.width, theme.row_new),
             .sending => {
                 self.spinner.render(.init(inner.x, inner.y, 2, 1), buf);
                 var text_buf: [80]u8 = undefined;
                 const events = entry.events();
-                const text = if (events == 0) "Sending. Press x to cancel." else std.fmt.bufPrint(&text_buf, "Listening. Press x to stop and see the {d} event{s} so far.", .{
-                    events, if (events == 1) "" else "s",
-                }) catch "Listening. Press x to stop.";
+                const text = if (events == 0)
+                    if (focused) "Sending. Press x to cancel." else "Sending. Press ctrl-x to cancel."
+                else
+                    std.fmt.bufPrint(&text_buf, "{d} event{s} so far. Press {s} to stop and see {s}.", .{
+                        events,
+                        if (events == 1) "" else "s",
+                        if (focused) "x" else "ctrl-x",
+                        if (events == 1) "it" else "them",
+                    }) catch "Listening.";
                 _ = buf.setString(inner.x + 2, inner.y, text, inner.width -| 2, theme.row_sending);
             },
             .failed => (zui.Paragraph{ .content = entry.message, .style = theme.flash_error, .wrap = true })
@@ -2443,6 +2651,7 @@ test "a GraphQL request has variables and shows errors that come with a 200" {
     var h = try Harness.init(testing.allocator, &app, 120, 30);
     defer h.deinit();
     var url_buffer: [64]u8 = undefined;
+    app.fetches_schema = false;
     try h.send("n");
     try h.expectNotVisible("variables");
     try h.send(server.url(&url_buffer));
@@ -2472,6 +2681,7 @@ test "a subscription is stopped by hand and keeps its events" {
     var h = try Harness.init(testing.allocator, &app, 120, 30);
     defer h.deinit();
     var url_buffer: [64]u8 = undefined;
+    app.fetches_schema = false;
     try app.open(.{ .method = .GRAPHQL, .url = server.url(&url_buffer), .body = "query A { a } subscription B { n }" });
     _ = h.tick();
     h.render();
@@ -2486,12 +2696,187 @@ test "a subscription is stopped by hand and keeps its events" {
     }
     _ = h.tick();
     h.render();
-    try h.expectVisible("Press x to stop and see the 2 events so far.");
-    try h.send("x");
+    try h.expectVisible("2 events so far. Press ctrl-x to stop and see them.");
+    try h.send("\x18");
     try h.expectVisible("Stopped listening.");
     try h.expectVisible("body(GRAPHQL)[101 Switching Protocols]");
     try h.expectVisible("\"n\": 1");
     try testing.expect(!app.current.?.response().?.failed);
+}
+
+const test_schema = @import("graphql_schema.zig").test_body;
+
+fn testGraphql(app: *App, body: []const u8) !void {
+    app.* = .init(testing.allocator, testing.io);
+    errdefer app.deinit();
+    app.fetches_schema = false;
+    app.gql.schema = try .parse(app.gql.schema_arena.allocator(), test_schema);
+    app.gql.docs.show(&app.gql.schema.?);
+    try app.open(.{ .method = .GRAPHQL, .url = "g.test", .body = body });
+    app.focusEditor(.body);
+    _ = app.update(.tick);
+}
+
+test "the schema is loaded for the query, and again for another server" {
+    var server: http.TestServer = undefined;
+    const reply = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ test_schema.len, test_schema });
+    try server.start(reply);
+    defer server.stop();
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 40);
+    defer h.deinit();
+    var url_buffer: [64]u8 = undefined;
+    try app.open(.{ .method = .GRAPHQL, .url = server.url(&url_buffer), .headers = "X-Key: k", .body = "{ nope }" });
+    _ = h.tick();
+    // The URL could still be half typed.
+    try testing.expectEqual(null, app.gql.job);
+    try h.send("\t\t");
+    try h.expectVisible("query (loading schema)");
+    for (0..500) |_| {
+        if (app.gql.job == null) break;
+        _ = h.tick();
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try h.expectNotVisible("(loading schema)");
+    try h.expectVisible("Line 1: Query has no field nope.");
+    try testing.expect(std.mem.indexOf(u8, server.request(), "X-Key: k\r\n") != null);
+    // The request itself was not sent.
+    try testing.expectEqual(.new, app.current.?.status);
+
+    try app.url.setText("ftp://x");
+    _ = h.tick();
+    h.render();
+    try h.expectVisible("query (no schema)");
+    try testing.expectEqual(null, app.gql.schema);
+    try testing.expectEqual(0, app.gql.problems.len);
+    try h.send("\x07");
+    try h.expectVisible("Only http and https URLs are supported.");
+}
+
+test "suggestions are picked while typing a query" {
+    var app: App = undefined;
+    try testGraphql(&app, "");
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 40);
+    defer h.deinit();
+    try h.send("{\nus");
+    try h.expectVisible("[User!]!");
+    // Enter starts a new line until an item is chosen.
+    try h.send("\r");
+    try testing.expectEqualStrings("{\nus\n", app.body.text());
+    try h.send("\x7fe");
+    _ = h.press(.down);
+    try h.send("\r");
+    try testing.expectEqualStrings("{\nusers", app.body.text());
+    try h.send("(\x0e");
+    try h.expectVisible("Role");
+    try h.send("ro\tA\t) { n");
+    try h.expectVisible("name");
+    // Escape only closes the suggestions.
+    _ = h.press(.escape);
+    try testing.expectEqual(.request, app.view_kind);
+    try h.send("ame } }");
+    try testing.expectEqualStrings("{\nusers(role: ADMIN) { name } }", app.body.text());
+    try testing.expectEqual(0, app.gql.problems.len);
+    // An argument that has a colon does not get another one.
+    app.body.cursor = std.mem.indexOf(u8, app.body.text(), "le:").?;
+    try h.send("\x0e\t");
+    try testing.expectEqualStrings("{\nusers(role: ADMIN) { name } }", app.body.text());
+    // Without suggestions, tab goes on.
+    try h.send("\t");
+    try testing.expectEqual(.variables, app.field());
+}
+
+test "the docs lead to a field that is written into the query" {
+    var app: App = undefined;
+    try testGraphql(&app, "");
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 40);
+    defer h.deinit();
+    try h.send("\x07");
+    try h.expectVisible("docs(schema)");
+    try h.expectVisible("Entry points");
+    try h.send("\r");
+    try h.expectVisible("docs(Query)");
+    try h.send("\r");
+    try h.expectVisible("docs(Query.user)");
+    try h.expectVisible("by ID.");
+    try h.send("i");
+    try h.expectVisible("Inserted user.");
+    try testing.expectEqualStrings("query {\n  user(id: \"\") {\n    id\n    name\n    role\n  }\n}\n", app.current.?.body);
+    try h.send("i");
+    try h.expectVisible("The query has this field already.");
+    try h.send("/nick\r");
+    try h.expectVisible("User.nick: String");
+    try h.send("\r");
+    try h.expectVisible("Deprecated. Use name.");
+    try h.send("i");
+    try testing.expect(std.mem.indexOf(u8, app.body.text(), "    role\n    nick\n  }") != null);
+    // The panel stays open while writing, and opens where the cursor is.
+    try h.send("\t");
+    try testing.expectEqual(.request, app.view_kind);
+    try h.expectVisible("docs(User.nick)");
+    try h.send("\x07");
+    try h.expectVisible("docs(User.nick)");
+    for (0..3) |_| _ = h.press(.escape);
+    try testing.expectEqual(.request, app.view_kind);
+    try h.expectNotVisible("docs(");
+    try h.expectVisible("Not sent yet. Press ctrl-r to send.");
+}
+
+test "the GraphQL workspace stays in the editor and shows the response" {
+    var server: http.TestServer = undefined;
+    try server.start("HTTP/1.1 200 OK\r\nContent-Length: 16\r\n\r\n{\"data\":{\"a\":1}}");
+    defer server.stop();
+    var app: App = undefined;
+    try testGraphql(&app, "{ search { __typename } }");
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 40);
+    defer h.deinit();
+    var url_buffer: [64]u8 = undefined;
+    try app.url.setText(server.url(&url_buffer));
+    h.render();
+    // Sending makes room for the response.
+    try h.send("\x07\x12");
+    try settle(&h);
+    try testing.expectEqual(.request, app.view_kind);
+    try h.expectVisible("\"a\": 1");
+    try h.expectVisible("{ search { __typename } }");
+    try h.send("\t\t\t");
+    try testing.expectEqual(.response, app.view_kind);
+    try h.send("h");
+    try h.expectVisible("Content-Length: 16");
+    try h.send("e");
+    try testing.expectEqual(.body, app.field());
+    _ = h.press(.escape);
+    try h.send("\r");
+    // From the table, the query comes back with the response.
+    try h.expectVisible("{ search { __typename } }");
+    try h.expectVisible("\"a\": 1");
+    // A narrow screen shows one at a time.
+    _ = try h.resize(80, 40);
+    try h.expectNotVisible("{ search { __typename } }");
+    try h.expectVisible("\"a\": 1");
+}
+
+test "the GraphQL workspace draws at every size" {
+    var app: App = undefined;
+    try testGraphql(&app, "query A($a: Int) {\n  user { id nme }\n  s: \"\"\"a\nb\"\"\"\n}\n");
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 80, 24);
+    defer h.deinit();
+    for ([_][]const u8{ "", "\x0e", "\x1b", "\x07", "\r", "\r", "G", "/e", "\r", "/zzz\r", "\x1b", "\t" }) |keys| {
+        try h.send(keys);
+        var w: u16 = 1;
+        while (w < 200) : (w += 9) {
+            var height: u16 = 1;
+            while (height < 50) : (height += 1) {
+                _ = try h.resize(w, height);
+                h.render();
+            }
+        }
+    }
 }
 
 test "responses survive a restart, for requests that are still the same" {

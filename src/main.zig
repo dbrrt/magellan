@@ -250,6 +250,11 @@ test {
     _ = @import("request.zig");
     _ = @import("http.zig");
     _ = @import("graphql.zig");
+    _ = @import("graphql_query.zig");
+    _ = @import("graphql_schema.zig");
+    _ = @import("graphql_check.zig");
+    _ = @import("graphql_complete.zig");
+    _ = @import("graphql_insert.zig");
     _ = @import("grpc.zig");
     _ = @import("history.zig");
     _ = @import("hpack.zig");

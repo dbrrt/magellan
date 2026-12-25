@@ -32,6 +32,17 @@ pub const row_redirect = fg(214);
 pub const row_error = fg(202);
 pub const row_sending = fg(78);
 
+pub const query_keyword = fg(33).withBold();
+pub const query_argument = fg(117);
+pub const query_variable = fg(214);
+pub const query_string = fg(78);
+pub const query_value = fg(201);
+pub const query_problem = fg(202).withUnderline();
+pub const docs_heading = fg(51).withBold();
+pub const docs_link = fg(117);
+pub const docs_value = fg(214);
+pub const docs_text = fg(246);
+
 pub const crumb = badge(51);
 pub const crumb_active = badge(214);
 pub const prompt = fg(117);

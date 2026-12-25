@@ -104,6 +104,9 @@ pub const Context = struct {
     variables: []const vars.Variable = &.{},
     /// Where `~` leads in a file name.
     home: []const u8 = "",
+    /// The answer to a GraphQL request without a query is left as it came,
+    /// for `graphql_schema.zig` to read.
+    raw_schema: bool = false,
 };
 
 const Prepared = union(enum) {
@@ -132,6 +135,7 @@ const Prepared = union(enum) {
                 .body = draft.body,
             }) },
         };
+        if (prepared == .graphql and context.raw_schema) prepared.graphql.explore = false;
         if (draft.auth.type == .aws) try aws.sign(arena, switch (prepared) {
             .http => |*request| request,
             .graphql => |*request| &request.http,
@@ -171,6 +175,10 @@ pub fn describe(err: anyerror) []const u8 {
         error.EarlierResponse => "This response is from an earlier session. Send the request again to follow it.",
         error.WebSocketProtocolError => "The server broke the WebSocket rules.",
         error.OperationNeeded => "The query has several operations. Enter the name of the one to send.",
+        error.NoFieldPicked => "Select a field to insert.",
+        error.BrokenQuery => "The query has a mistake. Correct it first, so the field can go in the right place.",
+        error.NoPlace => "Nothing in the query has this type yet. First insert a field that leads to it.",
+        error.AlreadyThere => "The query has this field already.",
         error.UnknownOperation => "The query has no operation with that name.",
         error.UnsupportedEncoding => "Messages can be sent with gzip, deflate or identity as grpc-encoding.",
         error.InvalidCompression => "The server sent a message that cannot be decompressed.",

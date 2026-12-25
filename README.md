@@ -115,12 +115,18 @@ A URL without a scheme uses https, or http on localhost. Headers go one per line
 
 ### GraphQL
 
-Pick `GRAPHQL` as the method.
+Pick `GRAPHQL` as the method. On a screen of at least 100 columns, the query, its variables and the response are shown together, as in GraphiQL. `ctrl-r` sends without leaving the query, and `ctrl-x` cancels.
 
-* Leave the query empty to see the server's schema.
+* **Suggestions** appear as you type fields, arguments, values, types and variables. `tab` takes one, the arrow keys choose another, and `ctrl-n` asks for them anywhere.
+* **Mistakes** are underlined before you send, with the reason below the query. They never keep you from sending.
+* **Docs** open with `ctrl-g`, on the field at the cursor. `enter` goes into a field or type, `esc` goes back and `/` searches. `i` writes the selected field into the query, with the arguments it needs.
+
+All three use the server's schema. Magellan asks for it when you enter the query, with your headers and credentials, and again if those or the URL change. Press `r` in the docs to reload it. A server that does not share its schema still works, but then only the syntax is checked.
+
+* Leave the query empty to see the whole schema as text.
 * If the query holds several operations, name the one to send in the operation field.
 * A response with errors is shown in red, even when its status is 200.
-* A subscription runs until the server ends it or you press `x`, and then shows its events. Its headers are also sent in the first message, where many servers look for credentials.
+* A subscription runs until the server ends it or you stop it, and then shows its events. Its headers are also sent in the first message, where many servers look for credentials.
 
 ### gRPC
 

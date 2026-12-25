@@ -4,6 +4,7 @@
 const std = @import("std");
 const http = @import("http.zig");
 const websocket = @import("websocket.zig");
+const query_text = @import("graphql_query.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -102,11 +103,11 @@ const Operations = struct {
             }
             const kind = std.meta.stringToEnum(OperationKind, first) orelse {
                 // A fragment, or something that does not belong here.
-                if (isNameStart(first[0])) self.skipSelection(null);
+                if (query_text.isNameStart(first[0])) self.skipSelection(null);
                 continue;
             };
             const second = self.token();
-            const named = if (second) |t| isNameStart(t[0]) else false;
+            const named = if (second) |t| query_text.isNameStart(t[0]) else false;
             self.skipSelection(if (named) null else second);
             return .{ .kind = kind, .name = if (named) second.? else "" };
         }
@@ -140,12 +141,12 @@ const Operations = struct {
                 ' ', '\t', '\r', '\n', ',' => self.at += 1,
                 '#' => self.at = std.mem.indexOfAnyPos(u8, text, start, "\r\n") orelse text.len,
                 '"' => {
-                    self.at = endOfString(text, start);
+                    self.at = query_text.endOfString(text, start).end;
                     return text[start..self.at];
                 },
                 else => |c| {
                     self.at += 1;
-                    if (isNameStart(c)) while (self.at < text.len and (isNameStart(text[self.at]) or std.ascii.isDigit(text[self.at]))) {
+                    if (query_text.isNameStart(c)) while (self.at < text.len and (query_text.isNameStart(text[self.at]) or std.ascii.isDigit(text[self.at]))) {
                         self.at += 1;
                     };
                     return text[start..self.at];
@@ -153,31 +154,6 @@ const Operations = struct {
             }
         }
         return null;
-    }
-
-    fn endOfString(text: []const u8, start: usize) usize {
-        const block = std.mem.startsWith(u8, text[start..], "\"\"\"");
-        var i = start + @as(usize, if (block) 3 else 1);
-        while (i < text.len) {
-            if (block) {
-                if (std.mem.startsWith(u8, text[i..], "\\\"\"\"")) {
-                    i += 4;
-                    continue;
-                }
-                if (std.mem.startsWith(u8, text[i..], "\"\"\"")) return i + 3;
-            } else switch (text[i]) {
-                '\\' => i += 1,
-                '"' => return i + 1,
-                '\n' => return i, // never closed
-                else => {},
-            }
-            i += 1;
-        }
-        return text.len;
-    }
-
-    fn isNameStart(c: u8) bool {
-        return std.ascii.isAlphabetic(c) or c == '_';
     }
 };
 
@@ -397,6 +373,7 @@ const introspection =
     \\      enumValues(includeDeprecated: true) { name description isDeprecated deprecationReason }
     \\      possibleTypes { name }
     \\    }
+    \\    directives { name description args { ...Input } }
     \\  }
     \\}
     \\fragment Input on __InputValue { name description type { ...Type } defaultValue }
