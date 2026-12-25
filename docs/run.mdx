@@ -1,0 +1,39 @@
+---
+title: Run in a script
+description: Send a collection without the UI, and use the result in CI.
+icon: terminal
+---
+
+`magellan run` sends the requests of a collection one after the other.
+
+```text
+$ magellan run my-api --env staging --var token=$TOKEN
+ok    200     41ms  GET      List users
+FAIL  500    112ms  POST     Create a user
+
+1 of 2 succeeded.
+```
+
+It exits with 1 if any request fails or has a status of 400 or higher. Redirects are not followed, and count as a success.
+
+## Variables
+
+Name an environment with `--env`. The one you use in the UI is not picked up. `--var name=value` sets one variable, and wins over the environment.
+
+## A single request
+
+Name a request, or give its URL, to send only that one. Its body goes to standard output, and the line about it to standard error, so you can pipe the body:
+
+```bash
+magellan run my-api "List users" | jq .
+```
+
+## In CI
+
+Collections are read from Magellan's [data folder](/collections#files). To use one from your repository, point `XDG_DATA_HOME` at a folder that has `magellan/collections` in it:
+
+```bash
+XDG_DATA_HOME=$PWD/api timeout 60 magellan run shop --var base_url=http://localhost:3000
+```
+
+There is no time limit of its own. Use `timeout` if a server may never answer.

@@ -8,6 +8,8 @@
 Magellan is a terminal UI for calling HTTP, GraphQL and gRPC APIs, in the spirit of Postman and Insomnia.
 Your requests sit in one table, grouped into collections. You drill into one to edit it or read its response, the way K9s does for a cluster.
 
+[Website](https://dbrrt.github.io/magellan/) · [Documentation](https://dbrrt.github.io/magellan/docs/)
+
 <img src="assets/screen_requests.png" alt="The requests table, with rows colored by status"/>
 
 <details>
@@ -34,6 +36,7 @@ zig build -Doptimize=ReleaseSafe
 Magellan is tested on Linux. It is meant to work on macOS too, but CI does not cover it.
 
 For development, `just dev` builds and starts it, `just test` runs the tests, and `just` lists the rest.
+The website is in `site/` and the documentation in `docs/`, built with [OpenMint](https://github.com/dbrrt/openmint). `just docs` previews it.
 
 ## Usage
 

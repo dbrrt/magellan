@@ -1,0 +1,32 @@
+---
+title: Environments
+description: Use the same requests for local, staging and production.
+icon: variable
+---
+
+An environment is a named set of variables. Write `{{base_url}}/users` in a request, and the environment in use says which server that is.
+
+![The list of environments, with the one in use](/images/environments.webp)
+
+<Steps>
+  <Step title="Open the environments">
+    Press `v` in the table of requests.
+  </Step>
+  <Step title="Create one">
+    Press `n` and give it a name. Write one variable per line, then press `esc` to save.
+
+    ```text
+    base_url = https://staging.example.com
+    token = your-token
+    ```
+  </Step>
+  <Step title="Use it">
+    Press `enter` on an environment. Its name is shown at the top of the screen, and is remembered for the next start.
+  </Step>
+</Steps>
+
+## How variables are filled in
+
+- They work in every field, and can use other variables.
+- A request is not sent while a variable has no value. The exception is the body, where it is sent as typed.
+- Values are inserted as they are, so quote and escape them yourself in JSON.

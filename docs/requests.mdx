@@ -1,0 +1,48 @@
+---
+title: Edit and send
+description: The method, URL, headers and body of a request.
+icon: send
+---
+
+Press `n` for a new request, or `e` to edit the selected one. `tab` goes to the next field and `ctrl-r` sends.
+
+![The editor, with a POST request that has headers and a JSON body](/images/editor.webp)
+
+## Method
+
+`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD` and `OPTIONS` send an HTTP request. [`GRAPHQL`](/graphql) and [`GRPC`](/grpc) change the fields to fit those APIs.
+
+## URL
+
+A URL without a scheme uses `https`, or `http` on localhost. So `api.example.com/users` and `localhost:3000/users` both work as they are.
+
+## Headers
+
+Write one header per line, as `Name: value`.
+
+```text
+Accept: application/json
+X-Request-Source: magellan
+```
+
+`Content-Length` and `Transfer-Encoding` are set for you. For tokens and keys, use [authentication](/authentication), which hides them on screen.
+
+## Body
+
+A valid JSON body is sent as `application/json`, unless you set another `Content-Type` header.
+
+Every field can contain [variables](/environments), such as `{{base_url}}/users`.
+
+## Send several at once
+
+In the table, `s` sends the selected request and `x` cancels it. You don't have to wait for one to finish before you send the next. The color of a row shows how it went:
+
+| Color | Meaning |
+| --- | --- |
+| Gray | Not sent yet |
+| Green | Waiting for the response |
+| Blue | Succeeded |
+| Yellow | Redirect |
+| Orange | Failed, or a status of 400 or higher |
+
+`/` filters the table, `d` duplicates a request and `r` gives it a name.

@@ -1,0 +1,29 @@
+---
+title: Authentication
+description: Tokens, passwords, API keys and AWS signatures.
+icon: key-round
+---
+
+Press `a` on a request, or `ctrl-t` in the editor. Choose the type with the left and right arrows, fill in the fields and press `enter`.
+
+![The authentication form, with a hidden bearer token](/images/auth.webp)
+
+| Type | What it sends |
+| --- | --- |
+| Bearer token | An `Authorization` header with the token |
+| Basic | An `Authorization` header with the user and password |
+| API key in a header | The key, in a header you name |
+| API key in the URL | The key, in a query parameter you name |
+| AWS signature | A signature, version 4. It also works for S3-compatible storage |
+
+Secrets are hidden as you type. `ctrl-o` shows them.
+
+For [gRPC](/grpc), use a bearer token, basic, or a key in a header.
+
+<Info>
+  Use a [variable](/environments) as the secret, such as `{{token}}`. The collection file then contains only its name.
+</Info>
+
+## Where secrets are stored
+
+Credentials are saved in the collection file as you typed them. Only your user can read the file, but it is not encrypted, so check it before you share it.

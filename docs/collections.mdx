@@ -1,0 +1,58 @@
+---
+title: Collections
+description: Group requests, and keep them in files you can share.
+icon: folder
+---
+
+Press `esc` in the table of requests to see your collections. `enter` opens one, and `all` shows every request.
+
+![The list of collections, with the number of requests in each](/images/collections.webp)
+
+A new request joins the collection you have open. To move one, press `m` and type the name of a collection, new or existing.
+
+<Warning>
+  A request outside a collection is gone when you quit.
+</Warning>
+
+## Files
+
+Collections are saved as you go, one JSON file each, in `~/.local/share/magellan`, or in `$XDG_DATA_HOME/magellan` when that is set.
+
+<Tree>
+  <Tree.Folder name="magellan" defaultOpen>
+    <Tree.Folder name="collections" defaultOpen>
+      <Tree.File name="shop.json" />
+    </Tree.Folder>
+    <Tree.Folder name="environments" defaultOpen>
+      <Tree.File name="local.json" />
+    </Tree.Folder>
+    <Tree.Folder name="responses" defaultOpen>
+      <Tree.File name="shop.responses" />
+    </Tree.Folder>
+  </Tree.Folder>
+</Tree>
+
+A collection file is readable JSON:
+
+```json shop.json
+{
+  "requests": [
+    {
+      "name": "List users",
+      "method": "GET",
+      "url": "{{base_url}}/users?active=true",
+      "headers": "Accept: application/json",
+      "body": "",
+      "auth": { "type": "bearer", "name": "", "secret": "{{token}}" }
+    }
+  ]
+}
+```
+
+A file that changed outside Magellan is never overwritten. Restart to load it.
+
+## Share a collection
+
+Copy its file. Headers and credentials are saved as you typed them, so check the file first. [Variables](/environments) keep tokens out of it.
+
+Only your user can read these files, but nothing is encrypted.

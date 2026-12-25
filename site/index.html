@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Magellan: an API client for your terminal</title>
+<meta name="description" content="Magellan is a terminal UI for calling HTTP, GraphQL and gRPC APIs. Requests sit in one table, grouped into collections, and every action is a key.">
+<meta name="theme-color" content="#131217">
+<meta property="og:title" content="Magellan: an API client for your terminal">
+<meta property="og:description" content="Call HTTP, GraphQL and gRPC APIs from one table of requests.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://dbrrt.github.io/magellan/">
+<meta property="og:image" content="https://dbrrt.github.io/magellan/docs/images/requests.webp">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="canonical" href="https://dbrrt.github.io/magellan/">
+<link rel="icon" href="docs/favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <a class="logo" href="./"><img src="logo.svg" alt="Magellan" width="364" height="92"></a>
+  <nav class="keys" aria-label="Main">
+    <a href="docs/" data-key="d"><kbd>&lt;d&gt;</kbd> Docs</a>
+    <a href="#install" data-key="i"><kbd>&lt;i&gt;</kbd> Install</a>
+    <a href="docs/keys/" data-key="k"><kbd>&lt;k&gt;</kbd> Shortcuts</a>
+    <a href="https://github.com/dbrrt/magellan" data-key="s"><kbd>&lt;s&gt;</kbd> Source</a>
+  </nav>
+</header>
+
+<main id="main">
+  <section class="hero">
+    <h1>An API client for your&nbsp;terminal</h1>
+    <p>Magellan calls HTTP, GraphQL and gRPC APIs. Your requests sit in one table. Go into one to edit it or read its response, the way K9s does for a cluster.</p>
+    <p class="actions">
+      <a class="button" href="docs/quickstart/">Get started</a>
+      <a class="button quiet" href="https://github.com/dbrrt/magellan">View the source</a>
+    </p>
+  </section>
+
+  <figure class="screen">
+    <div tabindex="0" role="region" aria-label="Screenshot of the requests table">
+      <img src="docs/images/requests.webp" width="2444" height="1168" alt="Magellan's table of requests, with the collection, name, method, URL, status, time and size of each. Rows are colored by status.">
+    </div>
+    <figcaption>
+      <span class="ok">200 succeeded</span>
+      <span class="redirect">301 redirect</span>
+      <span class="error">404 failed</span>
+      <span class="sending">still sending</span>
+    </figcaption>
+  </figure>
+
+  <section class="split">
+    <div>
+      <h2>GraphQL with the schema at hand</h2>
+      <p>Magellan reads the server's schema and suggests fields, arguments and types as you type. Mistakes are underlined before you send, and <kbd>ctrl-g</kbd> opens the docs for the field at the cursor.</p>
+      <p>The query, its variables and the response stay on one screen.</p>
+      <p><a href="docs/graphql/">Write a query</a></p>
+    </div>
+    <figure class="screen">
+      <div tabindex="0" role="region" aria-label="Screenshot of the GraphQL workspace">
+        <img src="docs/images/graphql.webp" width="2444" height="1408" loading="lazy" alt="A GraphQL query with a list of suggested fields and their types, next to its JSON response.">
+      </div>
+    </figure>
+  </section>
+
+  <section class="split flip">
+    <div>
+      <h2>The same requests, in a script</h2>
+      <p><code>magellan run</code> sends a collection without the UI. It exits with 1 if any request fails, so a CI job fails too.</p>
+      <p>Name one request to get only its body, ready for <code>jq</code>.</p>
+      <p><a href="docs/run/">Run a collection</a></p>
+    </div>
+    <div class="box">
+      <h3>shell</h3>
+<pre tabindex="0"><b>$</b> magellan run my-api --env staging
+<span class="ok">ok    200     41ms  GET      List users</span>
+<span class="error">FAIL  500    112ms  POST     Create a user</span>
+
+1 of 2 succeeded.
+
+<b>$</b> magellan run my-api "List users" | jq .</pre>
+    </div>
+  </section>
+
+  <section class="grid" aria-label="More features">
+    <div class="box">
+      <h3>gRPC</h3>
+      <p>Call a service through reflection or a <code>.proto</code> file. Enter only the host to see every service it has.</p>
+      <p><a href="docs/grpc/">Call a service</a></p>
+    </div>
+    <div class="box">
+      <h3>environments</h3>
+      <p>Write <code>{{base_url}}</code> once, then switch between local, staging and production. Tokens stay out of your collections.</p>
+      <p><a href="docs/environments/">Set variables</a></p>
+    </div>
+    <div class="box">
+      <h3>collections</h3>
+      <p>Each one is a JSON file on your disk, saved as you go. The last 10 responses to every request are kept too.</p>
+      <p><a href="docs/collections/">Group requests</a></p>
+    </div>
+    <div class="box">
+      <h3>bruno</h3>
+      <p>Bring a collection of <code>.bru</code> files and its environments with one command. The originals are only read.</p>
+      <p><a href="docs/bruno/">Import a collection</a></p>
+    </div>
+  </section>
+
+  <section id="install" class="install">
+    <h2>Build it from source</h2>
+    <p>There is no packaged release yet. You need <a href="https://ziglang.org/download/">Zig 0.16.0</a>. Magellan is tested on Linux, and meant to work on macOS.</p>
+    <div class="box">
+      <h3>shell</h3>
+      <button type="button" class="copy" hidden>Copy</button>
+<pre tabindex="0"><code id="commands">git clone https://github.com/dbrrt/magellan.git
+cd magellan
+zig build -Doptimize=ReleaseSafe
+./zig-out/bin/magellan https://api.github.com/zen</code></pre>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <a class="crumb" href="docs/">&lt;docs&gt;</a>
+  <a class="crumb" href="https://github.com/dbrrt/magellan">&lt;github&gt;</a>
+  <a class="crumb" href="https://github.com/dbrrt/magellan/issues">&lt;issues&gt;</a>
+  <span>Docs built with <a href="https://github.com/dbrrt/openmint">OpenMint</a></span>
+</footer>
+
+<script>
+  // The keys in the header work, as they do in Magellan.
+  addEventListener('keydown', (event) => {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.repeat) return;
+    document.querySelector(`[data-key="${CSS.escape(event.key)}"]`)?.click();
+  });
+  const copy = document.querySelector('.copy');
+  if (navigator.clipboard) {
+    copy.hidden = false;
+    copy.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(document.getElementById('commands').textContent);
+        copy.textContent = 'Copied';
+      } catch {
+        copy.textContent = 'Not copied';
+      }
+      setTimeout(() => { copy.textContent = 'Copy'; }, 2000);
+    });
+  }
+</script>
+</body>
+</html>

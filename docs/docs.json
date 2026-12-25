@@ -1,0 +1,58 @@
+{
+  "$schema": "https://mintlify.com/docs.json",
+  "name": "Magellan",
+  "description": "An API client for your terminal, for HTTP, GraphQL and gRPC.",
+  "theme": "linden",
+  "version": 2,
+  "colors": {
+    "primary": "#8A5200",
+    "light": "#FFAF00"
+  },
+  "icons": { "library": "lucide" },
+  "logo": "/favicon.svg",
+  "favicon": "/favicon.svg",
+  "seo": {
+    "metatags": { "canonical": "https://dbrrt.github.io/magellan/docs" }
+  },
+  "navbar": {
+    "links": [
+      { "label": "Home", "href": "https://dbrrt.github.io/magellan/" },
+      { "type": "github", "href": "https://github.com/dbrrt/magellan" }
+    ]
+  },
+  "footer": {
+    "socials": { "github": "https://github.com/dbrrt/magellan" }
+  },
+  "navigation": {
+    "groups": [
+      {
+        "group": "Getting started",
+        "icon": "rocket",
+        "pages": ["index", "quickstart"]
+      },
+      {
+        "group": "Requests",
+        "icon": "send",
+        "pages": ["requests", "responses", "authentication", "graphql", "grpc"]
+      },
+      {
+        "group": "Organize",
+        "icon": "folder",
+        "pages": ["collections", "environments", "bruno"]
+      },
+      {
+        "group": "Automate",
+        "icon": "terminal",
+        "pages": ["run"]
+      },
+      {
+        "group": "Reference",
+        "icon": "book-open",
+        "pages": ["keys", "cli", "limits"]
+      }
+    ]
+  },
+  "contextual": {
+    "options": ["copy", "view"]
+  }
+}

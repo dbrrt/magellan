@@ -1,0 +1,33 @@
+---
+title: Import from Bruno
+description: Copy a Bruno collection and its environments.
+icon: import
+---
+
+```bash
+magellan import path/to/collection
+```
+
+This copies a [Bruno](https://www.usebruno.com) collection of `.bru` files and its environments. Bruno's files are only read.
+
+## Secrets
+
+Bruno does not write secrets to its files. Fill them in afterwards, under [environments](/environments), or pass them along:
+
+```bash
+magellan import path/to/collection --var token=$TOKEN
+```
+
+## One environment only
+
+`--env` fills in the values of one environment, instead of copying them all:
+
+```bash
+magellan import path/to/collection --env staging
+```
+
+## What is not imported
+
+- Scripts, tests and file uploads
+- Bruno's newer YAML collections
+- Authentication other than bearer, basic, API keys and AWS signatures

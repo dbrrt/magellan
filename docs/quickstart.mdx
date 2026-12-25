@@ -1,0 +1,58 @@
+---
+title: Quickstart
+description: Build Magellan, send a request and save it in a collection.
+icon: rocket
+---
+
+## Install
+
+Magellan is built from source with [Zig 0.16.0](https://ziglang.org/download/).
+
+```bash
+git clone https://github.com/dbrrt/magellan.git
+cd magellan
+zig build -Doptimize=ReleaseSafe
+```
+
+The program is `zig-out/bin/magellan`. Copy it to a folder on your `PATH`:
+
+```bash
+install -Dm755 zig-out/bin/magellan ~/.local/bin/magellan
+```
+
+<Info>
+  Magellan is tested on Linux. It is meant to work on macOS too, but CI does not cover it.
+</Info>
+
+## Send a request
+
+<Steps>
+  <Step title="Start with a URL">
+    ```bash
+    magellan https://api.github.com/zen
+    ```
+
+    The editor opens with the request ready to send. Without a URL, Magellan starts on your requests, and `n` makes a new one.
+  </Step>
+  <Step title="Send it">
+    Press `enter` in the URL field, or `ctrl-r` anywhere in the editor. The response opens when it arrives.
+  </Step>
+  <Step title="Go back">
+    Press `esc` to return to the table of requests. `enter` shows the response again, and `e` edits the request.
+  </Step>
+  <Step title="Save it">
+    Press `m` and type the name of a collection. It is created if it does not exist, and from then on every change is saved.
+  </Step>
+</Steps>
+
+<Warning>
+  A request outside a collection is gone when you quit.
+</Warning>
+
+## Find your way
+
+The keys of each view are listed at the top of the screen, and the bar at the bottom shows where you are. `esc` always goes back one step.
+
+You can also type `:` and a command, such as `:collections`, `:environments` or `:quit`. The start of its name is enough, and `tab` completes it.
+
+The mouse works too. Click a field or a pane to go to it, and scroll with the wheel. Most terminals select text while you hold `shift`.
