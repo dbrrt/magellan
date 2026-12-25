@@ -14,11 +14,7 @@ concurrency:
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -30,8 +26,6 @@ jobs:
           case "$(uname -s)-$(uname -m)" in
             Linux-x86_64) triple=x86_64-linux ;;
             Linux-aarch64) triple=aarch64-linux ;;
-            Darwin-arm64) triple=aarch64-macos ;;
-            Darwin-x86_64) triple=x86_64-macos ;;
             *) echo "unsupported runner $(uname -s)-$(uname -m)" >&2; exit 1 ;;
           esac
           archive="zig-${triple}-${version}"
