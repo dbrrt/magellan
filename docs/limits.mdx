@@ -1,0 +1,25 @@
+---
+title: Limits
+description: What Magellan does not do yet, and the sizes it works with.
+icon: ruler
+---
+
+## Installation
+
+There is no packaged release yet, so you [build from source](/quickstart). Linux is tested. macOS is meant to work, but CI does not cover it.
+
+## Saved responses
+
+A request keeps its last 10 responses, up to 8 MiB each and 64 MiB per collection. If Magellan is killed instead of quit, those of the last few seconds are lost.
+
+## Response size
+
+Responses are held in memory. A body is cut off after 256 MiB, unless you start Magellan with a higher `--max-body`, in MiB. A body over 8 MiB is shown in parts and not indented.
+
+## gRPC
+
+Messages can be received with zstd, but not sent with it. An AWS signature or an API key in the URL cannot be used.
+
+## Report a problem
+
+Open an issue on [GitHub](https://github.com/dbrrt/magellan/issues).

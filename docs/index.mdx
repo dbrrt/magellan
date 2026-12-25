@@ -1,0 +1,35 @@
+---
+title: Magellan
+sidebarTitle: Introduction
+description: An API client for your terminal, for HTTP, GraphQL and gRPC.
+icon: compass
+---
+
+Magellan is a terminal UI for calling APIs, in the spirit of Postman and Insomnia. Your requests sit in one table, grouped into collections. You go into one to edit it or read its response, the way K9s does for a cluster.
+
+![The requests table, with rows colored by status](/images/requests.webp)
+
+<Columns cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Build Magellan and send your first request.
+  </Card>
+  <Card title="Keyboard shortcuts" icon="keyboard" href="/keys">
+    Every key, view by view.
+  </Card>
+  <Card title="GraphQL" icon="braces" href="/graphql">
+    Suggestions, checks and docs from the server's schema.
+  </Card>
+  <Card title="gRPC" icon="network" href="/grpc">
+    Call a service through reflection or a `.proto` file.
+  </Card>
+  <Card title="Environments" icon="variable" href="/environments">
+    Use the same requests for staging and production.
+  </Card>
+  <Card title="Run in a script" icon="terminal" href="/run">
+    Send a whole collection without the UI, in CI for example.
+  </Card>
+</Columns>
+
+<Note>
+  Magellan is at version 0.1.0 and has no packaged release yet. You build it from source. [Limits](/limits) lists what to expect.
+</Note>

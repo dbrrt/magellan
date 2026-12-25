@@ -1,0 +1,53 @@
+---
+title: Command line
+description: The commands and flags of magellan.
+icon: square-terminal
+---
+
+## magellan
+
+```bash
+magellan [url] [--max-body <MiB>]
+```
+
+Starts the UI. With a URL, a request for it is ready to send.
+
+| Flag | What it does |
+| --- | --- |
+| `--max-body <MiB>` | Cut responses off after this much, instead of 256 MiB. They are held in memory |
+| `-h`, `--help` | Show the help |
+
+## magellan run
+
+```bash
+magellan run <collection> [<request>] [flags]
+```
+
+Sends a collection, or one request of it, without the UI. See [Run in a script](/run).
+
+| Flag | What it does |
+| --- | --- |
+| `--env <name>` | Use this environment. Without it, none is used |
+| `--var <name>=<value>` | Set a variable, also over one in the environment. Can be repeated |
+| `--max-body <MiB>` | Cut responses off after this much |
+
+## magellan import
+
+```bash
+magellan import <folder> [flags]
+```
+
+Copies a Bruno collection. See [Import from Bruno](/bruno).
+
+| Flag | What it does |
+| --- | --- |
+| `--env <name>` | Fill in this environment, instead of copying them all |
+| `--var <name>=<value>` | Set a variable, such as a secret Bruno keeps itself. Can be repeated |
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Everything succeeded |
+| 1 | A request failed, had a status of 400 or higher, or the command could not run |
+| 2 | The arguments are wrong |

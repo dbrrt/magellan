@@ -1,0 +1,103 @@
+/* The colors are those of src/theme.zig. */
+:root {
+  color-scheme: dark;
+  --ground: #131217;
+  --text: #dcdcdc;
+  --muted: #a3a3a3;
+  --strong: #fff;
+  --line: #0087ff;
+  --line-idle: #4a4a52;
+  --key: #3d9fff;
+  --title: #00ffff;
+  --amber: #ffaf00;
+  --ok: #87d7ff;
+  --error: #ff7a33;
+  --sending: #5fd787;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 2rem; }
+body {
+  margin: 0 auto;
+  max-width: 78rem;
+  padding: 0 clamp(1rem, 4vw, 2.5rem);
+  background: var(--ground);
+  color: var(--text);
+  font: 1rem/1.65 "JetBrains Mono", ui-monospace, "DejaVu Sans Mono", monospace;
+  font-variant-ligatures: none;
+}
+a { color: var(--ok); text-underline-offset: .25em; }
+a:hover { color: var(--strong); }
+:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; }
+img { display: block; max-width: 100%; height: auto; }
+p { margin: 0 0 1rem; max-width: 62ch; }
+h1, h2 { color: var(--strong); line-height: 1.2; text-wrap: balance; margin: 0 0 1.25rem; }
+h1 { font-size: clamp(2rem, 5.2vw, 3.5rem); letter-spacing: -.03em; }
+h2 { font-size: clamp(1.4rem, 2.6vw, 1.85rem); letter-spacing: -.02em; }
+code, kbd { font: inherit; }
+p code { color: var(--amber); overflow-wrap: anywhere; }
+kbd { color: var(--key); font-weight: 700; }
+
+.skip { position: absolute; left: -99rem; }
+.skip:focus { left: 1rem; top: 1rem; }
+
+.top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 1.25rem 3rem; padding: 1.75rem 0; }
+.logo img { width: 11.5rem; }
+.keys { display: grid; grid-template-columns: repeat(2, auto); gap: .1rem 2rem; }
+.keys a { color: var(--muted); text-decoration: none; padding: .15rem 0; }
+.keys a:hover { color: var(--strong); }
+
+.hero { padding: clamp(2.5rem, 7vw, 5.5rem) 0 clamp(2rem, 5vw, 3.5rem); }
+.hero p { font-size: 1.1rem; }
+.actions { display: flex; flex-wrap: wrap; gap: 1rem; margin: 2rem 0 0; }
+.button { background: var(--amber); color: #131217; font-weight: 700; font-size: 1rem; text-decoration: none; padding: .6rem 1.1rem; }
+.button:hover { background: var(--strong); color: #131217; }
+.button.quiet { background: none; color: var(--ok); box-shadow: inset 0 0 0 1px var(--line-idle); }
+.button.quiet:hover { color: var(--strong); box-shadow: inset 0 0 0 1px var(--ok); }
+
+.screen { margin: 0; min-width: 0; }
+.screen > div { border: 1px solid var(--line-idle); overflow-x: auto; }
+.screen img { width: 100%; }
+.screen figcaption { display: flex; flex-wrap: wrap; gap: .25rem 2rem; margin-top: .9rem; font-size: .9rem; }
+.ok { color: var(--ok); }
+.redirect { color: var(--amber); }
+.error { color: var(--error); }
+.sending { color: var(--sending); }
+
+.split { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); gap: 2rem clamp(2rem, 5vw, 4rem); align-items: center; margin-top: clamp(5rem, 11vw, 8.5rem); }
+.split p:last-child { margin: 0; }
+.flip > :first-child { order: 1; }
+.flip { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+
+/* A pane, with its title set into the border. */
+.box { position: relative; border: 1px solid var(--line); padding: 1.75rem 1.4rem 1.4rem; min-width: 0; }
+.box h3 { position: absolute; top: 0; left: 50%; transform: translate(-50%, -50%); margin: 0; padding: 0 .75rem; background: var(--ground); color: var(--title); font-size: 1rem; line-height: 1.2; }
+.box p:last-child { margin: 0; }
+pre { margin: 0; overflow-x: auto; font: inherit; font-size: .92rem; line-height: 1.6; }
+pre b { color: var(--key); }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 25rem), 1fr)); gap: 2.25rem 1.5rem; margin-top: clamp(5rem, 11vw, 8.5rem); }
+.grid .box { display: flex; flex-direction: column; }
+.grid .box p:last-child { margin-top: auto; }
+
+.install { margin: clamp(5rem, 11vw, 8.5rem) 0 clamp(4rem, 8vw, 6rem); }
+.install .box { margin-top: 2.25rem; }
+.copy { position: absolute; top: .8rem; right: .8rem; background: var(--ground); border: 1px solid var(--line-idle); color: var(--muted); font: inherit; font-size: .85rem; padding: .3rem .7rem; cursor: pointer; }
+.copy:hover { color: var(--strong); border-color: var(--ok); }
+
+footer { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; padding: 1.5rem 0 2.5rem; color: var(--muted); font-size: .9rem; }
+footer span { margin-left: auto; }
+.crumb { background: var(--title); color: #131217; padding: .1rem .6rem; text-decoration: none; }
+.crumb:hover { background: var(--amber); color: #131217; }
+
+@media (max-width: 56rem) {
+  .split, .flip { grid-template-columns: minmax(0, 1fr); }
+  .flip > :first-child { order: 0; }
+}
+/* Below this the text of a screenshot is too small, so it scrolls instead. */
+@media (max-width: 44rem) {
+  .screen img { width: 46rem; max-width: none; }
+  .copy { position: static; margin-bottom: 1rem; }
+  footer span { margin-left: 0; width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

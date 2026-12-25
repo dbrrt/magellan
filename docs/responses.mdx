@@ -1,0 +1,39 @@
+---
+title: Read responses
+description: Search, save and compare what the server sent.
+icon: file-text
+---
+
+Press `enter` on a request to see its response. JSON is indented for you.
+
+![A JSON response, indented](/images/response.webp)
+
+| Key | Action |
+| --- | --- |
+| `h` | Switch between the body and the headers |
+| `/` | Search. `n` and `shift-n` go through the matches |
+| `w` | Save the body to a file. An existing file is never replaced |
+| `s` | Send the request again |
+| `g`, `shift-g` | Go to the top or the bottom |
+
+## Earlier responses
+
+A request keeps its last 10 responses, and they are still there after a restart. `[` goes to an older one and `]` to a newer one.
+
+They are saved apart from the collection, so you can share a collection file without them. [Limits](/limits#saved-responses) has the sizes.
+
+## Redirects
+
+A redirect is shown as the server sent it. Press `f` to follow it.
+
+Credentials and custom headers are not sent along to another host, port or scheme. An AWS signature is never sent along.
+
+## Long bodies
+
+A body over 8 MiB is shown in parts and not indented. `p` goes to the next part and `shift-p` to the previous one. A search covers all of them.
+
+A body is cut off after 256 MiB. To change that, start Magellan with a different limit, in MiB:
+
+```bash
+magellan --max-body 1024
+```

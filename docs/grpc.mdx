@@ -1,0 +1,42 @@
+---
+title: gRPC
+description: Call a service through reflection or a .proto file.
+icon: network
+---
+
+Pick `GRPC` as the method, and write the address as `host:port/package.Service/Method`.
+
+```text
+localhost:50051/helloworld.Greeter/SayHello
+```
+
+The message is JSON. For a method that takes a stream, write a list of messages.
+
+```json
+{ "name": "Ada" }
+```
+
+## Explore a server
+
+Leave out part of the address to see what is there:
+
+| Address | What it shows |
+| --- | --- |
+| `localhost:50051` | Every service |
+| `localhost:50051/helloworld.Greeter` | The service, with its message types |
+
+## Message types
+
+Message types come from the server's [reflection](https://grpc.io/docs/guides/reflection/). Without it, enter the path of a `.proto` file in the last field. Imports are looked up in its folder and every folder above.
+
+## TLS
+
+The connection uses TLS, except on localhost. For another server without TLS, start the address with `http://`.
+
+## Streams
+
+A streamed response is shown once it is complete. If it never ends, set a `grpc-timeout` header, such as `5S`, to see what arrived in that time.
+
+## Compression
+
+To compress what you send, set a `grpc-encoding` header to `gzip`, `deflate` or `snappy`. Messages can be received with those and with zstd.

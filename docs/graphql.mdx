@@ -1,0 +1,59 @@
+---
+title: GraphQL
+description: Write queries with suggestions, checks and docs from the server's schema.
+icon: braces
+---
+
+Pick `GRAPHQL` as the method. On a screen of at least 100 columns, the query, its variables and the response are shown together, as in GraphiQL. `ctrl-r` sends without leaving the query, and `ctrl-x` cancels.
+
+![A query with suggestions for the fields of an order, next to its response](/images/graphql.webp)
+
+## Suggestions
+
+Fields, arguments, values, types and variables are suggested as you type. `tab` takes one and the arrow keys choose another.
+
+`ctrl-space` or `ctrl-n` asks for suggestions anywhere, even in an empty query. If the field you take needs braces, they are added.
+
+## Mistakes
+
+Mistakes are underlined before you send, with the reason below the query. They never keep you from sending.
+
+![A field that does not exist, with the reason below the query](/images/graphql-mistake.webp)
+
+## Docs
+
+`ctrl-g` opens the docs, on the field at the cursor.
+
+![The docs of the Query type, next to the query](/images/graphql-docs.webp)
+
+| Key | Action |
+| --- | --- |
+| `enter` | Go into a field or type |
+| `esc` | Go back |
+| `/` | Search |
+| `i` | Write the selected field into the query, with the arguments it needs |
+| `r` | Load the schema again |
+| `tab` | Return to the query, with the docs still open |
+| `ctrl-g` | Close the docs |
+
+## The schema
+
+Magellan asks the server for its schema when you enter the query, with your headers and credentials. It asks again if those or the URL change.
+
+A server that does not share its schema still works, but then only the syntax is checked.
+
+To read the whole schema as text, leave the query empty and send.
+
+## Operations and errors
+
+If the query holds several operations, name the one to send in the operation field.
+
+A response with errors is shown in red, even when its status is 200.
+
+## Subscriptions
+
+A subscription runs until the server ends it or you stop it, and then shows its events.
+
+- It uses a WebSocket, with the `graphql-transport-ws` protocol or the older `subscriptions-transport-ws`.
+- A server without one is asked for server-sent events. An `Accept: text/event-stream` header asks for them right away.
+- Over a WebSocket, the headers are also sent in the first message, where many servers look for credentials.
