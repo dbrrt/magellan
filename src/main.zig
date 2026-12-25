@@ -28,8 +28,8 @@ const usage =
     \\  --var <name>=<value>    Set a variable, such as a secret Bruno keeps itself
     \\
     \\Collections are saved in $XDG_DATA_HOME/magellan/collections, or in
-    \\~/.local/share/magellan/collections when that is not set. Environments are
-    \\in the folder next to it.
+    \\~/.local/share/magellan/collections when that is not set. Environments and
+    \\the last responses are in the folders next to it.
     \\
 ;
 
@@ -56,6 +56,7 @@ pub fn main(init: std.process.Init) !void {
     // Requests still work without a place to save them.
     if (openStorage(init, "environments")) |storage| try app.loadEnvironments(storage);
     if (openStorage(init, "collections")) |storage| try app.load(storage);
+    if (openStorage(init, "responses")) |storage| try app.loadResponses(storage);
     if (url) |arg| try app.open(.{ .url = arg });
 
     zui.run(App, &app, .{ .allocator = init.gpa, .io = init.io }) catch |err| switch (err) {
@@ -250,10 +251,12 @@ test {
     _ = @import("http.zig");
     _ = @import("graphql.zig");
     _ = @import("grpc.zig");
+    _ = @import("history.zig");
     _ = @import("hpack.zig");
     _ = @import("http2.zig");
     _ = @import("protobuf.zig");
     _ = @import("display.zig");
     _ = @import("app.zig");
     _ = @import("entry.zig");
+    _ = @import("websocket.zig");
 }

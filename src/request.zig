@@ -46,13 +46,15 @@ pub const Draft = struct {
     body: []const u8 = "",
     /// Only used by GraphQL.
     variables: []const u8 = "",
+    /// Which operation of a GraphQL query to send, if it has several.
+    operation: []const u8 = "",
     /// The .proto file with the service, only used by gRPC. Without one, the
     /// server is asked.
     proto: []const u8 = "",
     auth: Auth = .{},
 
     /// Every text field, for code that treats them all the same.
-    pub const texts = .{ "name", "url", "headers", "body", "variables", "proto" };
+    pub const texts = .{ "name", "url", "headers", "body", "variables", "operation", "proto" };
 
     /// Leaves out what is empty and not in every request, so other requests
     /// are saved as they were before those fields were added.
@@ -66,7 +68,7 @@ pub const Draft = struct {
             try out.objectField(name);
             try out.write(@field(self, name));
         }
-        inline for (.{ "variables", "proto" }) |name| if (@field(self, name).len > 0) {
+        inline for (.{ "variables", "operation", "proto" }) |name| if (@field(self, name).len > 0) {
             try out.objectField(name);
             try out.write(@field(self, name));
         };
@@ -121,7 +123,7 @@ const Prepared = union(enum) {
         draft.url = try draft.auth.addToUrl(arena, draft.url);
         draft.headers = try draft.auth.addToHeaders(arena, draft.headers);
         var prepared: Prepared = switch (draft.method) {
-            .GRAPHQL => .{ .graphql = try graphql.prepare(arena, draft.url, draft.headers, draft.body, draft.variables) },
+            .GRAPHQL => .{ .graphql = try graphql.prepare(arena, draft.url, draft.headers, draft.body, draft.variables, draft.operation) },
             .GRPC => .{ .grpc = try grpc.prepare(arena, draft.url, draft.headers, draft.body, try expandHome(arena, draft.proto, context.home)) },
             else => |method| .{ .http = try http.prepare(arena, .{
                 .method = method.toHttp(),
@@ -166,6 +168,12 @@ pub fn describe(err: anyerror) []const u8 {
         error.HttpHeadersInvalid => "The server did not answer with valid HTTP/1.1.",
         error.HttpContentEncodingUnsupported => "The response uses an unsupported compression.",
         error.ResponseIncomplete, error.HttpChunkTruncated => "The connection closed before the whole response arrived.",
+        error.EarlierResponse => "This response is from an earlier session. Send the request again to follow it.",
+        error.WebSocketProtocolError => "The server broke the WebSocket rules.",
+        error.OperationNeeded => "The query has several operations. Enter the name of the one to send.",
+        error.UnknownOperation => "The query has no operation with that name.",
+        error.UnsupportedEncoding => "Messages can be sent with gzip, deflate or identity as grpc-encoding.",
+        error.InvalidCompression => "The server sent a message that cannot be decompressed.",
         error.InvalidVariables => "The variables must be a JSON object.",
         error.InvalidJson => "The message is not valid JSON.",
         error.InvalidMethodPath => "Write the address as host:port/package.Service/Method.",
@@ -197,14 +205,16 @@ pub const Job = struct {
     gpa: Allocator,
     io: Io,
     arena: std.heap.ArenaAllocator,
-    request: Prepared,
-    future: Io.Future(void),
+    /// Null if the response is from an earlier session.
+    request: ?Prepared = null,
+    future: Io.Future(void) = .{ .any_future = null, .result = {} },
     done: std.atomic.Value(bool) = .init(false),
     outcome: anyerror!Response = error.Pending,
     /// Says more about a failure than its error can. Lives in `arena`.
     detail: []const u8 = "",
     /// Where a redirect led, if this follows one. Lives in `arena`.
     location: []const u8 = "",
+    progress: graphql.Progress = .{},
 
     pub fn start(gpa: Allocator, io: Io, draft: Draft, context: Context) !*Job {
         const job = try create(gpa, io);
@@ -219,18 +229,50 @@ pub const Job = struct {
     /// new job does not need this one.
     pub fn follow(job: *const Job) !*Job {
         const response = try job.outcome;
-        const sent = switch (job.request) {
-            .http => |request| request,
-            else => return error.NotARedirect,
-        };
+        const sent = job.request orelse return if (http.isRedirect(response)) error.EarlierResponse else error.NotARedirect;
         const next = try create(job.gpa, job.io);
         errdefer next.free();
         const arena = next.arena.allocator();
-        const request = try http.follow(arena, sent, response);
-        next.request = .{ .http = request };
-        next.location = try http.formatUrl(arena, request.uri);
+        const uri = switch (sent) {
+            .http => |request| blk: {
+                next.request = .{ .http = try http.follow(arena, request, response) };
+                break :blk next.request.?.http.uri;
+            },
+            .graphql => |request| blk: {
+                next.request = .{ .graphql = try request.follow(arena, response) };
+                break :blk next.request.?.graphql.http.uri;
+            },
+            .grpc => return error.NotARedirect,
+        };
+        next.location = try http.formatUrl(arena, uri);
         next.future = try job.io.concurrent(run, .{next});
         return next;
+    }
+
+    /// A finished job with a response from an earlier session, which is copied.
+    pub fn restore(gpa: Allocator, io: Io, response: Response, location: []const u8) !*Job {
+        const job = try create(gpa, io);
+        errdefer job.free();
+        const arena = job.arena.allocator();
+        var copy = response;
+        copy.reason = try arena.dupe(u8, response.reason);
+        copy.body = try arena.dupe(u8, response.body);
+        const headers = try arena.alloc(std.http.Header, response.headers.len);
+        for (headers, response.headers) |*to, from| to.* = .{
+            .name = try arena.dupe(u8, from.name),
+            .value = try arena.dupe(u8, from.value),
+        };
+        copy.headers = headers;
+        job.location = try arena.dupe(u8, location);
+        job.outcome = copy;
+        job.done = .init(true);
+        return job;
+    }
+
+    /// Ends a subscription, which then finishes with the events so far.
+    pub fn stop(job: *Job) void {
+        job.progress.keep.store(true, .release);
+        job.future.cancel(job.io);
     }
 
     /// A job that is not running yet.
@@ -240,8 +282,6 @@ pub const Job = struct {
             .gpa = gpa,
             .io = io,
             .arena = .init(gpa),
-            .request = undefined,
-            .future = undefined,
         };
         return job;
     }
@@ -258,9 +298,9 @@ pub const Job = struct {
 
     fn run(job: *Job) void {
         const arena = job.arena.allocator();
-        job.outcome = switch (job.request) {
+        job.outcome = switch (job.request.?) {
             .http => |request| http.send(job.gpa, arena, job.io, request),
-            .graphql => |request| graphql.send(job.gpa, arena, job.io, request),
+            .graphql => |request| graphql.send(job.gpa, arena, job.io, request, &job.progress, &job.detail),
             .grpc => |request| grpc.send(job.gpa, arena, job.io, request, &job.detail),
         };
         job.done.store(true, .release);

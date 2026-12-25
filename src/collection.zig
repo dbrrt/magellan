@@ -16,6 +16,8 @@ pub const Collection = struct {
     seen: ?u64 = null,
     /// The last save failed, so the file is behind.
     unsaved: bool = false,
+    /// Fingerprint of the responses as last read or written, see history.zig.
+    responses: u64 = 0,
 
     pub fn create(gpa: Allocator, name: []const u8) !*Collection {
         const self = try gpa.create(Collection);

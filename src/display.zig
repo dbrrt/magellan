@@ -6,6 +6,9 @@ const http = @import("http.zig");
 const theme = @import("theme.zig");
 const Allocator = std.mem.Allocator;
 
+/// How much of a body is shown. Laying out more would hold up the UI.
+pub const max_shown = 8 * 1024 * 1024;
+
 /// Response bytes are untrusted: a raw escape sequence would reach the
 /// terminal. Control characters and invalid UTF-8 become U+FFFD, tabs
 /// become spaces and CRLF becomes LF.
@@ -99,9 +102,14 @@ fn newline(arena: Allocator, out: *std.ArrayList(u8), depth: usize) !void {
 
 pub fn body(arena: Allocator, response: http.Response) ![]const u8 {
     if (response.body.len == 0) return "(empty body)";
-    const shown = try sanitize(arena, try prettyJson(arena, response.body));
-    if (!response.truncated) return shown;
-    return std.fmt.allocPrint(arena, "{s}\n\n[cut off after {d} MiB]", .{ shown, http.max_body / (1024 * 1024) });
+    const long = response.body.len > max_shown;
+    const shown = try sanitize(arena, if (long) response.body[0..max_shown] else try prettyJson(arena, response.body));
+    if (!long and !response.truncated) return shown;
+    var out: std.ArrayList(u8) = .fromOwnedSlice(@constCast(shown));
+    try out.appendSlice(arena, "\n");
+    if (long) try out.print(arena, "\n[these are the first {Bi} of {Bi:.1}, save the body to see the rest]", .{ @as(u64, max_shown), response.body.len });
+    if (response.truncated) try out.print(arena, "\n[cut off after {Bi:.1}]", .{response.body.len});
+    return out.items;
 }
 
 pub fn headers(arena: Allocator, response: http.Response) ![]const u8 {
@@ -331,7 +339,12 @@ test "body and headers become display text" {
     const a = arena.allocator();
     try testing.expectEqualStrings("(empty body)", try body(a, sample("", false)));
     try testing.expectEqualStrings("[\n  1\n]", try body(a, sample("[1]", false)));
-    try testing.expectEqualStrings("[1\n\n[cut off after 8 MiB]", try body(a, sample("[1", true)));
+    try testing.expectEqualStrings("[1\n\n[cut off after 2B]", try body(a, sample("[1", true)));
+    const long = try a.alloc(u8, max_shown + 1);
+    @memset(long, 'x');
+    const shown = try body(a, sample(long, false));
+    try testing.expect(shown.len < max_shown + 100);
+    try testing.expect(std.mem.endsWith(u8, shown, "x\n\n[these are the first 8MiB of 8.0MiB, save the body to see the rest]"));
     try testing.expectEqualStrings("A: 1\nB: \u{fffd}", try headers(a, sample("", false)));
 }
 

@@ -11,6 +11,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Header = std.http.Header;
 const WireReader = protobuf.WireReader;
+const flate = std.compress.flate;
 
 pub const Request = struct {
     uri: std.Uri,
@@ -22,9 +23,57 @@ pub const Request = struct {
     message: std.json.Value,
     /// The path of a .proto file, or empty to ask the server.
     proto: []const u8,
+    /// How to compress the messages that are sent.
+    encoding: Encoding = .identity,
 };
 
-pub const Error = http.DraftError || error{ InvalidMethodPath, ManagedMetadata, InvalidJson };
+/// How messages can be compressed, by the names gRPC gives it.
+const Encoding = enum {
+    identity,
+    gzip,
+    deflate,
+
+    /// What the server is told it may use.
+    const accepted = "gzip, deflate";
+
+    /// gRPC means the zlib format by "deflate", as HTTP does.
+    fn container(self: Encoding) flate.Container {
+        return switch (self) {
+            .identity => unreachable,
+            .gzip => .gzip,
+            .deflate => .zlib,
+        };
+    }
+
+    fn compress(self: Encoding, arena: Allocator, message: []const u8) Allocator.Error![]const u8 {
+        // This is what the compressor needs at least.
+        var out: Io.Writer.Allocating = try .initCapacity(arena, 64);
+        const window = try arena.alloc(u8, flate.max_window_len);
+        const compressor = try arena.create(flate.Compress);
+        self.compressTo(compressor, &out.writer, window, message) catch return error.OutOfMemory;
+        return out.written();
+    }
+
+    fn compressTo(self: Encoding, compressor: *flate.Compress, out: *Io.Writer, window: []u8, message: []const u8) Io.Writer.Error!void {
+        compressor.* = try .init(out, window, self.container(), .default);
+        try compressor.writer.writeAll(message);
+        try compressor.finish();
+    }
+
+    /// Fails with `StreamTooLong` over `limit` bytes.
+    fn decompress(self: Encoding, arena: Allocator, message: []const u8, limit: usize) ![]const u8 {
+        var in: Io.Reader = .fixed(message);
+        const window = try arena.alloc(u8, flate.max_window_len);
+        var decompressor: flate.Decompress = .init(&in, self.container(), window);
+        // A result as long as this limit already counts as too long.
+        return decompressor.reader.allocRemaining(arena, .limited(limit + 1)) catch |err| switch (err) {
+            error.ReadFailed => error.InvalidCompression,
+            else => |e| e,
+        };
+    }
+};
+
+pub const Error = http.DraftError || error{ InvalidMethodPath, ManagedMetadata, InvalidJson, UnsupportedEncoding };
 
 /// Everything returned lives in `arena`.
 pub fn prepare(arena: Allocator, url: []const u8, headers: []const u8, body: []const u8, proto_path: []const u8) Error!Request {
@@ -40,12 +89,15 @@ pub fn prepare(arena: Allocator, url: []const u8, headers: []const u8, body: []c
 
     var metadata: std.ArrayList(Header) = .empty;
     var has_agent = false;
+    var encoding: Encoding = .identity;
     var lines: http.HeaderLines = .init(headers);
     while (try lines.next()) |h| {
         const name = try std.ascii.allocLowerString(arena, h.name);
-        for ([_][]const u8{ "content-type", "content-length", "transfer-encoding", "te", "host", "connection", "grpc-encoding" }) |managed| {
+        for ([_][]const u8{ "content-type", "content-length", "transfer-encoding", "te", "host", "connection" }) |managed| {
             if (std.mem.eql(u8, name, managed)) return error.ManagedMetadata;
         }
+        if (std.mem.eql(u8, name, "grpc-encoding"))
+            encoding = std.meta.stringToEnum(Encoding, h.value) orelse return error.UnsupportedEncoding;
         has_agent = has_agent or std.mem.eql(u8, name, "user-agent");
         try metadata.append(arena, .{ .name = name, .value = try arena.dupe(u8, h.value) });
     }
@@ -61,6 +113,7 @@ pub fn prepare(arena: Allocator, url: []const u8, headers: []const u8, body: []c
         .method = method,
         .message = try protobuf.parseJson(arena, if (text.len == 0) "{}" else try arena.dupe(u8, text)),
         .proto = proto_path,
+        .encoding = encoding,
     };
 }
 
@@ -201,21 +254,22 @@ fn Client(comptime Connection: type) type {
                     self.detail.* = encoder.detail;
                     return err;
                 };
-                try self.frame(&out, bytes);
+                try self.frame(&out, bytes, self.request.encoding);
             }
             return out.items;
         }
 
-        fn frame(self: *Self, out: *protobuf.Out, message: []const u8) !void {
-            const len = std.math.cast(u32, message.len) orelse return error.OutOfMemory;
-            try out.append(self.arena, 0); // not compressed
+        fn frame(self: *Self, out: *protobuf.Out, message: []const u8, encoding: Encoding) !void {
+            const sent = if (encoding == .identity) message else try encoding.compress(self.arena, message);
+            const len = std.math.cast(u32, sent.len) orelse return error.OutOfMemory;
+            try out.append(self.arena, @intFromBool(encoding != .identity));
             try out.appendSlice(self.arena, &std.mem.toBytes(std.mem.nativeToBig(u32, len)));
-            try out.appendSlice(self.arena, message);
+            try out.appendSlice(self.arena, sent);
         }
 
-        /// `deadline` also passes on a `grpc-timeout`, which is meant for the
-        /// call itself and not for reading the schema.
-        fn call(self: *Self, service: []const u8, method: []const u8, body: []const u8, deadline: bool) !Result {
+        /// `own` also passes on the metadata that is meant for the call itself
+        /// and not for reading the schema.
+        fn call(self: *Self, service: []const u8, method: []const u8, body: []const u8, own: bool) !Result {
             var headers: std.ArrayList(Header) = .empty;
             try headers.appendSlice(self.arena, &.{
                 .{ .name = ":method", .value = "POST" },
@@ -226,8 +280,11 @@ fn Client(comptime Connection: type) type {
                 .{ .name = "content-type", .value = "application/grpc" },
             });
             for (self.request.metadata) |h| {
-                if (deadline or !std.mem.eql(u8, h.name, "grpc-timeout")) try headers.append(self.arena, h);
+                const about_call = std.mem.eql(u8, h.name, "grpc-timeout") or std.mem.eql(u8, h.name, "grpc-encoding");
+                if (own or !about_call) try headers.append(self.arena, h);
             }
+            if (http2.find(self.request.metadata, "grpc-accept-encoding") == null)
+                try headers.append(self.arena, .{ .name = "grpc-accept-encoding", .value = Encoding.accepted });
 
             const started: Io.Timestamp = .now(self.io, .awake);
             const reply = try self.connection.exchange(self.arena, headers.items, body, http.max_body);
@@ -242,7 +299,7 @@ fn Client(comptime Connection: type) type {
                 status = @enumFromInt(std.fmt.parseInt(u16, code, 10) catch @intFromEnum(Status.UNKNOWN));
                 message = try percentDecode(self.arena, http2.find(all, "grpc-message") orelse "");
             } else if (reply.reset) |code| {
-                status = self.resetStatus(code, deadline);
+                status = self.resetStatus(code, own);
                 message = try std.fmt.allocPrint(self.arena, "The server cut the call off (HTTP/2 error {d}).", .{code});
             } else if (std.mem.eql(u8, http2.find(all, ":status") orelse "", "404")) {
                 // How gateways say that a service does not exist.
@@ -252,45 +309,63 @@ fn Client(comptime Connection: type) type {
             } else if (!reply.truncated) {
                 return self.fail("The server answered with HTTP status {s}, but not as gRPC.", .{http2.find(all, ":status") orelse "?"});
             }
+            var truncated = reply.truncated;
+            const encoding = std.meta.stringToEnum(Encoding, http2.find(reply.headers, "grpc-encoding") orelse "identity");
             return .{
                 .status = status,
                 .message = message,
                 .headers = all,
-                .messages = try self.splitMessages(received, reply.truncated or reply.reset != null),
-                .truncated = reply.truncated,
+                .messages = try self.splitMessages(received, reply.reset != null, encoding, &truncated),
+                .truncated = truncated,
                 .elapsed_ms = elapsed,
             };
         }
 
         /// What a cut off call means, after the gRPC specification.
-        fn resetStatus(self: *Self, code: u32, deadline: bool) Status {
+        fn resetStatus(self: *Self, code: u32, own: bool) Status {
             return switch (code) {
                 7 => .UNAVAILABLE, // REFUSED_STREAM
                 // Servers also do this when the time is up.
-                8 => if (deadline and http2.find(self.request.metadata, "grpc-timeout") != null) .DEADLINE_EXCEEDED else .CANCELLED,
+                8 => if (own and http2.find(self.request.metadata, "grpc-timeout") != null) .DEADLINE_EXCEEDED else .CANCELLED,
                 11 => .RESOURCE_EXHAUSTED, // ENHANCE_YOUR_CALM
                 12 => .PERMISSION_DENIED, // INADEQUATE_SECURITY
                 else => .INTERNAL,
             };
         }
 
-        /// `partial` allows the last message to be cut off, and drops it.
-        fn splitMessages(self: *Self, body: []const u8, partial: bool) ![]const []const u8 {
+        /// `partial` allows the last message to be cut off, and drops it. So
+        /// does `truncated`, which is set if the messages are too large once
+        /// unpacked. `encoding` is null if it is not known.
+        fn splitMessages(self: *Self, body: []const u8, partial: bool, encoding: ?Encoding, truncated: *bool) ![]const []const u8 {
             var messages: std.ArrayList([]const u8) = .empty;
+            var room: usize = http.max_body;
             var rest = body;
             while (rest.len > 0) {
                 const whole = rest.len >= 5 and rest.len - 5 >= std.mem.readInt(u32, rest[1..5], .big);
                 if (!whole) {
-                    if (!partial) return error.ResponseIncomplete;
-                    if (body.len >= http.max_body and messages.items.len == 0) return self.fail("The response is larger than {d} MiB.", .{http.max_body / (1024 * 1024)});
+                    if (!partial and !truncated.*) return error.ResponseIncomplete;
                     break;
                 }
-                // Compression is only allowed when the client asks for it.
-                if (rest[0] != 0) return error.HttpContentEncodingUnsupported;
                 const len = std.mem.readInt(u32, rest[1..5], .big);
-                try messages.append(self.arena, rest[5..][0..len]);
+                const message = rest[5..][0..len];
+                const unpacked = if (rest[0] == 0) message else blk: {
+                    const how = encoding orelse return error.HttpContentEncodingUnsupported;
+                    // The specification calls this an error of the server.
+                    if (how == .identity) return error.InvalidCompression;
+                    break :blk how.decompress(self.arena, message, room) catch |err| switch (err) {
+                        error.StreamTooLong => {
+                            truncated.* = true;
+                            break;
+                        },
+                        else => |e| return e,
+                    };
+                };
+                room -|= unpacked.len;
+                try messages.append(self.arena, unpacked);
                 rest = rest[5 + len ..];
             }
+            if (truncated.* and messages.items.len == 0)
+                return self.fail("The response is larger than {d} MiB.", .{http.max_body / (1024 * 1024)});
             return messages.items;
         }
 
@@ -302,7 +377,7 @@ fn Client(comptime Connection: type) type {
             var message: protobuf.Out = .empty;
             try protobuf.putBytes(self.arena, &message, @intFromEnum(what), name);
             var body: protobuf.Out = .empty;
-            try self.frame(&body, message.items);
+            try self.frame(&body, message.items, .identity);
 
             var result = try self.call(reflection_services[self.reflection], "ServerReflectionInfo", body.items, false);
             if (result.status == .UNIMPLEMENTED and self.reflection == 0) {
@@ -434,6 +509,7 @@ test "bad gRPC drafts are refused" {
         try testing.expectError(error.InvalidMethodPath, prepare(a, url, "", "", ""));
     try testing.expectError(error.ManagedMetadata, prepare(a, "x", "Content-Type: a/b", "", ""));
     try testing.expectError(error.InvalidHeader, prepare(a, "x", "nope", "", ""));
+    try testing.expectError(error.UnsupportedEncoding, prepare(a, "x", "grpc-encoding: br", "", ""));
     try testing.expectError(error.InvalidJson, prepare(a, "x", "", "{a}", ""));
     try testing.expectError(error.MissingUrl, prepare(a, "", "", "", ""));
 }
@@ -444,10 +520,12 @@ const Script = struct {
     next: usize = 0,
     paths: [8][]const u8 = undefined,
     bodies: [8][]const u8 = undefined,
+    headers: [8][]const Header = undefined,
 
     fn exchange(self: *Script, _: Allocator, headers: []const Header, body: []const u8, _: usize) !http2.Reply {
         self.paths[self.next] = http2.find(headers, ":path").?;
         self.bodies[self.next] = body;
+        self.headers[self.next] = headers;
         defer self.next += 1;
         return self.replies[self.next];
     }
@@ -480,11 +558,15 @@ fn testSchemaReply(arena: Allocator) !http2.Reply {
 }
 
 fn runScript(arena: Allocator, script: *Script, url: []const u8, body: []const u8, detail: *[]const u8) !http.Response {
+    return runScriptWith(arena, script, url, "", body, detail);
+}
+
+fn runScriptWith(arena: Allocator, script: *Script, url: []const u8, metadata: []const u8, body: []const u8, detail: *[]const u8) !http.Response {
     var client: Client(*Script) = .{
         .connection = script,
         .arena = arena,
         .io = testing.io,
-        .request = try prepare(arena, url, "", body, ""),
+        .request = try prepare(arena, url, metadata, body, ""),
         .detail = detail,
         .schema = .{ .arena = arena },
     };
@@ -527,6 +609,61 @@ test "streams send and show lists, and keep what came before an error" {
     try testing.expectEqualStrings("DEADLINE_EXCEEDED", r.reason);
     try testing.expect(r.failed);
     try testing.expectEqualStrings("\x00\x00\x00\x00\x02\x08\x01\x00\x00\x00\x00\x00", script.bodies[1]);
+}
+
+test "messages are compressed on request, and unpacked" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Made by Python's gzip and zlib, from the message 08 07.
+    const packed_messages = [_]struct { []const u8, []const u8 }{
+        .{ "gzip", "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\xe3\x60\x07\x00\x54\x0d\x64\x17\x02\x00\x00\x00" },
+        .{ "deflate", "\x78\x9c\xe3\x60\x07\x00\x00\x19\x00\x10" },
+    };
+    for (packed_messages) |case| {
+        const reply = try std.mem.concat(arena, u8, &.{ &.{ 1, 0, 0, 0, @intCast(case[1].len) }, case[1], "\x00\x00\x00\x00\x02\x08\x01" });
+        var detail: []const u8 = "";
+        var script: Script = .{ .replies = &.{
+            try testSchemaReply(arena),
+            .{ .headers = &.{.{ .name = "grpc-encoding", .value = case[0] }}, .body = reply, .trailers = &ok_trailers },
+        } };
+        const metadata = try std.fmt.allocPrint(arena, "grpc-encoding: {s}", .{case[0]});
+        const r = try runScriptWith(arena, &script, "x/t.S/Many", metadata, "{\"n\": 5}", &detail);
+        // Messages in one response can differ in this.
+        try testing.expectEqualStrings("[{\"n\":7},{\"n\":1}]", r.body);
+
+        // The schema is asked for without compression.
+        try testing.expectEqual(null, http2.find(script.headers[0], "grpc-encoding"));
+        try testing.expectEqual(0, script.bodies[0][0]);
+        try testing.expectEqualStrings("gzip, deflate", http2.find(script.headers[1], "grpc-accept-encoding").?);
+        try testing.expectEqualStrings(case[0], http2.find(script.headers[1], "grpc-encoding").?);
+        const sent = script.bodies[1];
+        try testing.expectEqual(1, sent[0]);
+        try testing.expectEqual(sent.len - 5, std.mem.readInt(u32, sent[1..5], .big));
+        const encoding = std.meta.stringToEnum(Encoding, case[0]).?;
+        try testing.expectEqualStrings("\x08\x05", try encoding.decompress(arena, sent[5..], 100));
+        try testing.expectError(error.StreamTooLong, encoding.decompress(arena, sent[5..], 1));
+        try testing.expectError(error.InvalidCompression, encoding.decompress(arena, "nope", 100));
+
+        const text = "compress me " ** 10_000;
+        const small = try encoding.compress(arena, text);
+        try testing.expect(small.len < text.len / 50);
+        try testing.expectEqualStrings(text, try encoding.decompress(arena, small, text.len));
+    }
+}
+
+test "compression that was not announced is an error" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_]struct { []const u8, anyerror }{ .{ "identity", error.InvalidCompression }, .{ "br", error.HttpContentEncodingUnsupported } }) |case| {
+        var detail: []const u8 = "";
+        var script: Script = .{ .replies = &.{
+            try testSchemaReply(arena),
+            .{ .headers = &.{.{ .name = "grpc-encoding", .value = case[0] }}, .body = "\x01\x00\x00\x00\x00", .trailers = &ok_trailers },
+        } };
+        try testing.expectError(case[1], runScript(arena, &script, "x/t.S/One", "", &detail));
+    }
 }
 
 test "a call that is cut off keeps its messages" {

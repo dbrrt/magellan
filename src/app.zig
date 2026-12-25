@@ -5,6 +5,7 @@ const std = @import("std");
 const zui = @import("zui");
 const request = @import("request.zig");
 const http = @import("http.zig");
+const graphql = @import("graphql.zig");
 const theme = @import("theme.zig");
 const Entry = @import("entry.zig").Entry;
 const collection = @import("collection.zig");
@@ -12,6 +13,7 @@ const Collection = collection.Collection;
 const Viewer = @import("display.zig").Viewer;
 const AuthForm = @import("auth_form.zig").AuthForm;
 const environment = @import("environment.zig");
+const history = @import("history.zig");
 const Environment = environment.Environment;
 const vars = @import("variables.zig");
 
@@ -28,8 +30,9 @@ const info_width = 32;
 const header_height = 6;
 
 const View = enum { collections, requests, request, response, environments, environment };
-/// In tab order. Only GraphQL has variables, and only gRPC a .proto file.
-const Field = enum { method, url, headers, body, variables, proto };
+/// In tab order. Only GraphQL has variables and operations, and only gRPC a
+/// .proto file.
+const Field = enum { method, url, headers, body, variables, operation, proto };
 const PromptMode = enum {
     closed,
     command,
@@ -68,6 +71,9 @@ pub const App = struct {
     /// Row in the collections view. Row 0 is `all`.
     collection_cursor: usize = 0,
 
+    /// Where the last responses are kept. Without it they are lost on quitting.
+    response_storage: ?collection.Storage = null,
+
     /// Where environments are saved. Without it they cannot be created.
     environment_storage: ?collection.Storage = null,
     /// Sorted by name.
@@ -97,6 +103,7 @@ pub const App = struct {
     headers: zui.TextArea,
     body: zui.TextArea,
     variables: zui.TextArea,
+    operation: zui.TextInput,
     proto: zui.TextInput,
 
     // Response
@@ -136,6 +143,7 @@ pub const App = struct {
             .headers = .init(gpa),
             .body = .init(gpa),
             .variables = .init(gpa),
+            .operation = .init(gpa),
             .proto = .init(gpa),
             .environment_text = .init(gpa),
             .command = .init(gpa),
@@ -148,6 +156,8 @@ pub const App = struct {
         app.headers.placeholder_style = theme.hint;
         app.body.placeholder_style = theme.hint;
         app.variables.placeholder_style = theme.hint;
+        app.operation.placeholder = "Its name, if the query has several";
+        app.operation.placeholder_style = theme.hint;
         app.proto.placeholder = "~/project/service.proto, or nothing to ask the server";
         app.proto.placeholder_style = theme.hint;
         app.environment_text.placeholder = "base_url = https://api.example.com";
@@ -161,6 +171,7 @@ pub const App = struct {
         for (self.collections.items) |c| c.destroy(self.gpa);
         self.collections.deinit(self.gpa);
         if (self.storage) |*storage| storage.close();
+        if (self.response_storage) |*storage| storage.close();
         for (self.environments.items) |env| env.destroy(self.gpa);
         self.environments.deinit(self.gpa);
         if (self.environment_storage) |*storage| storage.close();
@@ -170,6 +181,7 @@ pub const App = struct {
         self.headers.deinit();
         self.body.deinit();
         self.variables.deinit();
+        self.operation.deinit();
         self.proto.deinit();
         self.environment_text.deinit();
         self.command.deinit();
@@ -200,6 +212,71 @@ pub const App = struct {
         }
         std.mem.sort(*Collection, self.collections.items, {}, Collection.lessThan);
         self.refresh();
+    }
+
+    /// Takes ownership of `storage` and gives the requests, which have to be
+    /// loaded by now, their last responses back.
+    pub fn loadResponses(self: *App, storage: collection.Storage) !void {
+        self.response_storage = storage;
+        const from = self.storage orelse return;
+        for (self.collections.items) |c| {
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            // What cannot be read is replaced on quitting.
+            const items = history.read(arena.allocator(), self.io, storage.dir, c.name) catch |err| switch (err) {
+                error.OutOfMemory => |e| return e,
+                else => continue,
+            };
+            for (items) |item| {
+                const entry = try self.findSent(arena.allocator(), c, item) orelse continue;
+                try entry.restore(self.gpa, self.io, item.response, item.location, item.sent);
+            }
+            c.responses = history.fingerprint(items);
+        }
+        var arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena.deinit();
+        const names = from.list(arena.allocator()) catch return;
+        history.prune(arena.allocator(), self.io, storage.dir, names) catch {};
+    }
+
+    /// The request that a response belongs to. It can have moved, if the
+    /// collection was changed outside Magellan.
+    fn findSent(self: *const App, arena: std.mem.Allocator, c: *Collection, item: history.Item) !?*Entry {
+        var index: usize = 0;
+        var found: ?*Entry = null;
+        for (self.entries.items) |entry| if (entry.collection == c) {
+            defer index += 1;
+            if (entry.status != .new or try history.keyOf(arena, entry.draft()) != item.key) continue;
+            if (index == item.index) return entry;
+            found = found orelse entry;
+        };
+        return found;
+    }
+
+    /// Writes the responses of every collection where they changed.
+    fn keepResponses(self: *App) !void {
+        const storage = self.response_storage orelse return;
+        for (self.collections.items) |c| {
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var items: std.ArrayList(history.Item) = .empty;
+            var index: usize = 0;
+            for (self.entries.items) |entry| if (entry.collection == c and !entry.isBlank()) {
+                defer index += 1;
+                try items.append(a, .{
+                    .index = index,
+                    .key = try history.keyOf(a, entry.draft()),
+                    .sent = entry.sent_ms,
+                    .location = entry.location,
+                    .response = entry.response() orelse continue,
+                });
+            };
+            const now = history.fingerprint(items.items);
+            if (now == c.responses) continue;
+            try history.write(a, self.io, storage.dir, c.name, items.items);
+            c.responses = now;
+        }
     }
 
     /// Takes ownership of `storage`, reads every environment in it, and goes
@@ -405,6 +482,14 @@ pub const App = struct {
         const owned = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(owned);
         try storage.rename(c, owned);
+        if (self.response_storage) |responses| {
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            // If this fails, they are written again on quitting.
+            history.rename(arena.allocator(), self.io, responses.dir, c.name, owned) catch {
+                c.responses = 0;
+            };
+        }
         self.gpa.free(c.name);
         c.name = owned;
         std.mem.sort(*Collection, self.collections.items, {}, Collection.lessThan);
@@ -414,6 +499,12 @@ pub const App = struct {
     fn deleteCollection(self: *App, c: *Collection) !void {
         const storage = self.storage orelse return error.NoStorage;
         try storage.delete(c);
+        if (self.response_storage) |responses| {
+            var arena: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena.deinit();
+            // If this fails, the next start tries again.
+            history.delete(arena.allocator(), self.io, responses.dir, c.name) catch {};
+        }
         // These may point at the requests about to go.
         self.viewer.setText("");
         self.visible.clearRetainingCapacity();
@@ -653,6 +744,9 @@ pub const App = struct {
                 failed = err;
             };
         }
+        self.keepResponses() catch |err| {
+            failed = err;
+        };
         if (failed != null and !self.warned) {
             self.warned = true;
             return self.flashErrorFmt("Not everything is saved. Quit again to lose it. {s}", .{collection.describe(failed.?)});
@@ -674,6 +768,7 @@ pub const App = struct {
             .headers => _ = try self.headers.handleKey(key),
             .body => _ = try self.body.handleKey(key),
             .variables => _ = try self.variables.handleKey(key),
+            .operation => _ = try self.operation.handleKey(key),
             .proto => _ = try self.proto.handleKey(key),
         }
     }
@@ -996,6 +1091,7 @@ pub const App = struct {
         try self.headers.setText(entry.headers);
         try self.body.setText(entry.body);
         try self.variables.setText(entry.variables);
+        try self.operation.setText(entry.operation);
         try self.proto.setText(entry.proto);
         self.focus.set(@intFromEnum(Field.url));
         self.view_kind = .request;
@@ -1013,6 +1109,7 @@ pub const App = struct {
             .headers = self.headers.text(),
             .body = self.body.text(),
             .variables = self.variables.text(),
+            .operation = self.operation.text(),
             .proto = self.proto.text(),
             .name = entry.name,
             .auth = entry.auth,
@@ -1044,6 +1141,11 @@ pub const App = struct {
     fn cancel(self: *App) void {
         const entry = self.current orelse return;
         if (entry.status != .sending) return;
+        if (entry.events() > 0) {
+            entry.job.?.stop();
+            if (entry.collect()) self.showResponse();
+            return self.flashInfo("Stopped listening.");
+        }
         entry.cancel();
         self.flashInfo("Request cancelled.");
     }
@@ -1071,6 +1173,7 @@ pub const App = struct {
 
     fn showResponse(self: *App) void {
         const entry = self.current orelse return;
+        entry.format() catch |err| self.explain(err);
         self.viewer.setText(if (self.show_headers) entry.response_headers else entry.response_body);
     }
 
@@ -1096,7 +1199,8 @@ pub const App = struct {
 
     fn field(self: *const App) Field {
         if (self.focus.index < 4) return @enumFromInt(self.focus.index);
-        return if (self.editedMethod() == .GRPC) .proto else .variables;
+        if (self.editedMethod() == .GRPC) return .proto;
+        return if (self.focus.index == 4) .variables else .operation;
     }
 
     fn editedMethod(self: *const App) request.Method {
@@ -1105,7 +1209,8 @@ pub const App = struct {
 
     fn syncFocus(self: *App) void {
         self.focus.count = switch (self.editedMethod()) {
-            .GRAPHQL, .GRPC => 5,
+            .GRAPHQL => 6,
+            .GRPC => 5,
             else => 4,
         };
         const editing = self.view_kind == .request and self.auth_form == null;
@@ -1114,6 +1219,7 @@ pub const App = struct {
         self.headers.focused = editing and self.field() == .headers;
         self.body.focused = editing and self.field() == .body;
         self.variables.focused = editing and self.field() == .variables;
+        self.operation.focused = editing and self.field() == .operation;
         self.proto.focused = editing and self.field() == .proto;
         self.environment_text.focused = self.view_kind == .environment;
     }
@@ -1546,14 +1652,11 @@ pub const App = struct {
         const rest = Rect.init(area.x, area.y + 3, area.width, area.height - 3);
         const method = self.editedMethod();
         const left, const body_area = split(rest, area.width >= 80);
-        const headers_area, const extra_area = switch (method) {
-            .GRAPHQL => split(left, false),
-            .GRPC => .{
-                Rect.init(left.x, left.y, left.width, left.height -| 3),
-                Rect.init(left.x, left.bottom() -| 3, left.width, @min(3, left.height)),
-            },
-            else => .{ left, null },
-        };
+        // The last field of GraphQL and gRPC takes one line.
+        const has_line = method == .GRAPHQL or method == .GRPC;
+        const upper = Rect.init(left.x, left.y, left.width, if (has_line) left.height -| 3 else left.height);
+        const line_area = Rect.init(left.x, left.bottom() -| 3, left.width, @min(3, left.height));
+        const headers_area, const variables_area = if (method == .GRAPHQL) split(upper, false) else .{ upper, null };
 
         self.url.placeholder, self.headers.placeholder, self.body.placeholder = switch (method) {
             .GRAPHQL => .{ "https://api.example.com/graphql", "Authorization: Bearer token", "{ users { name } }, or nothing to see the schema" },
@@ -1583,10 +1686,13 @@ pub const App = struct {
             .GRPC => " message ",
             else => " body ",
         }, body_area, buf));
-        if (extra_area) |extra| if (method == .GRPC)
-            viewInput(&self.proto, frame, self.fieldBox(.proto, " .proto file ", extra, buf))
-        else
-            viewTextArea(&self.variables, frame, self.fieldBox(.variables, " variables ", extra, buf));
+        if (variables_area) |variables|
+            viewTextArea(&self.variables, frame, self.fieldBox(.variables, " variables ", variables, buf));
+        switch (method) {
+            .GRAPHQL => viewInput(&self.operation, frame, self.fieldBox(.operation, " operation ", line_area, buf)),
+            .GRPC => viewInput(&self.proto, frame, self.fieldBox(.proto, " .proto file ", line_area, buf)),
+            else => {},
+        }
 
         // Last, so it sits on top of the other fields.
         self.method.popup_style = theme.border_focused;
@@ -1661,7 +1767,12 @@ pub const App = struct {
             .cancelled => _ = buf.setString(inner.x, inner.y, "Cancelled. Press s to send again.", inner.width, theme.row_new),
             .sending => {
                 self.spinner.render(.init(inner.x, inner.y, 2, 1), buf);
-                _ = buf.setString(inner.x + 2, inner.y, "Sending. Press x to cancel.", inner.width - 2, theme.row_sending);
+                var text_buf: [80]u8 = undefined;
+                const events = entry.events();
+                const text = if (events == 0) "Sending. Press x to cancel." else std.fmt.bufPrint(&text_buf, "Listening. Press x to stop and see the {d} event{s} so far.", .{
+                    events, if (events == 1) "" else "s",
+                }) catch "Listening. Press x to stop.";
+                _ = buf.setString(inner.x + 2, inner.y, text, inner.width -| 2, theme.row_sending);
             },
             .failed => (zui.Paragraph{ .content = entry.message, .style = theme.flash_error, .wrap = true })
                 .render(inner, buf),
@@ -1871,6 +1982,7 @@ test "every view draws at every size" {
     var h = try Harness.init(testing.allocator, &app, 80, 24);
     defer h.deinit();
     try addRequests(&app, &.{ "one.test", "two.test" });
+    try app.open(.{ .method = .GRAPHQL, .url = "g" });
     try app.open(.{ .method = .GRPC, .url = "a", .name = "Named", .auth = .{ .type = .aws } });
     _ = app.update(.{ .key = .{ .code = .escape } });
     for ([_][]const u8{ "ge", "\x1b", "Ge", "\x1b", "a", "\x1b", "v", "nx\r", "a = 1", "\x1b", "\x04", "\r", "\rg", ":coll\r", "\r", "/t", "\r\x04", "\r:", "resp\r", "/x\r", "w", "\x1b", "\x1b", "a", "\x1b", "e", "\x14\x1b[Z\x1b[C", "\x1b", "\x1b[Z\r" }) |keys| {
@@ -2347,6 +2459,112 @@ test "a GraphQL request has variables and shows errors that come with a 200" {
     try testing.expect(std.mem.endsWith(u8, server.request(), "{\"query\":\"{ a }\",\"variables\":{\"n\":1}}"));
     _ = h.press(.escape);
     try h.expectVisible("GRAPHQL");
+}
+
+test "a subscription is stopped by hand and keeps its events" {
+    var server: graphql.TestSocketServer = undefined;
+    const event = "{\"id\":\"1\",\"type\":\"next\",\"payload\":{\"data\":{\"n\":1}}}";
+    try server.start(&.{ event, event });
+    server.stay = true;
+    defer server.stop();
+    var app: App = .init(testing.allocator, testing.io);
+    defer app.deinit();
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    var url_buffer: [64]u8 = undefined;
+    try app.open(.{ .method = .GRAPHQL, .url = server.url(&url_buffer), .body = "query A { a } subscription B { n }" });
+    _ = h.tick();
+    h.render();
+    try h.expectVisible("operation");
+    try h.send("\x12");
+    try h.expectVisible("The query has several operations.");
+    try h.send("\t\t\t\tB\x12");
+    try testing.expectEqualStrings("B", app.current.?.operation);
+    for (0..500) |_| {
+        if (app.current.?.events() == 2) break;
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    _ = h.tick();
+    h.render();
+    try h.expectVisible("Press x to stop and see the 2 events so far.");
+    try h.send("x");
+    try h.expectVisible("Stopped listening.");
+    try h.expectVisible("body(GRAPHQL)[101 Switching Protocols]");
+    try h.expectVisible("\"n\": 1");
+    try testing.expect(!app.current.?.response().?.failed);
+}
+
+test "responses survive a restart, for requests that are still the same" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var kept = testing.tmpDir(.{ .iterate = true });
+    defer kept.cleanup();
+    var url_buffer: [64]u8 = undefined;
+    {
+        var server: http.TestServer = undefined;
+        try server.start("HTTP/1.1 302 Found \x1b[2J\r\nLocation: /y\r\nContent-Length: 11\r\n\r\n{\"ok\":true}");
+        defer server.stop();
+        var app: App = undefined;
+        try testApp(&app, tmp);
+        defer app.deinit();
+        try app.loadResponses(try collection.testStorage(kept));
+        var h = try Harness.init(testing.allocator, &app, 120, 30);
+        defer h.deinit();
+        try h.send(":coll\rnapi\r\r");
+        try app.open(.{ .url = "other.test" });
+        try app.open(.{ .url = server.url(&url_buffer) });
+        try h.send("\x12");
+        try settle(&h);
+        // A name changes nothing about the response.
+        _ = h.press(.escape);
+        try h.send("rMine\r\x03");
+        try h.expectQuit();
+    }
+    for (0..2) |_| {
+        var app: App = undefined;
+        try testApp(&app, tmp);
+        defer app.deinit();
+        try app.loadResponses(try collection.testStorage(kept));
+        var h = try Harness.init(testing.allocator, &app, 120, 30);
+        defer h.deinit();
+        try testing.expectEqual(.new, app.entries.items[0].status);
+        try h.expectVisible("302");
+        try h.expectVisible("11B");
+        try h.send("G\r");
+        try h.expectVisible("[302 Found \u{fffd}[2J]");
+        try h.expectVisible("\"ok\": true");
+        try h.send("h");
+        try h.expectVisible("Location: /y");
+        try h.send("f");
+        try h.expectVisible("Send the request again to follow it.");
+        try h.send("\x03");
+        try h.expectQuit();
+    }
+    // Renaming the collection takes them along. A changed request keeps its
+    // old response until it is sent again, also over a restart.
+    {
+        var app: App = undefined;
+        try testApp(&app, tmp);
+        defer app.deinit();
+        try app.loadResponses(try collection.testStorage(kept));
+        var h = try Harness.init(testing.allocator, &app, 120, 30);
+        defer h.deinit();
+        try h.send(":coll\rjr\x15new\r");
+        try kept.dir.access(testing.io, "new.responses", .{});
+        try h.send("\rGe/z");
+        _ = h.press(.escape);
+        try h.send("\x03");
+        try h.expectQuit();
+    }
+    var app: App = undefined;
+    try testApp(&app, tmp);
+    defer app.deinit();
+    try app.loadResponses(try collection.testStorage(kept));
+    var h = try Harness.init(testing.allocator, &app, 120, 30);
+    defer h.deinit();
+    try testing.expectEqual(302, app.entries.items[1].response().?.status);
+    try h.send(":coll\rj\x04\t\r");
+    try testing.expectError(error.FileNotFound, kept.dir.access(testing.io, "new.responses", .{}));
 }
 
 test "a gRPC request to something else explains the failure" {

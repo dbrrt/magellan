@@ -83,7 +83,7 @@ magellan --help
 | Set up authentication | `a` | `ctrl-t` in the editor |
 | Send the selected request | `s` | You can send several at once |
 | Send from the editor | `ctrl-r` | `enter` also sends, in the URL field |
-| Cancel a running request | `x` | |
+| Cancel a running request | `x` | Stops a subscription and shows its events |
 | View the response | `enter` | Opens the editor if the request was never sent |
 | Switch between body and headers | `h` | In the response view |
 | Search a response | `/`text⏎ | `n` and `shift-n` jump to the next and previous match. `esc` ends the search |
@@ -114,6 +114,7 @@ A collection is a named group of requests. Open one to see only its requests, or
 * Each collection is one JSON file, in `$XDG_DATA_HOME/magellan/collections` or `~/.local/share/magellan/collections`.
 * Headers and credentials are saved as you typed them, tokens included. Only your user can read the files, but check them before you share one.
 * A file that changed outside Magellan is never overwritten. Restart to load it.
+* The last response to each request is written when you quit and is there again after a restart, unless it is over 8 MiB. Responses go into `magellan/responses`, next to the collections, so they are not in the file you share. They are not encrypted, and only your user can read them.
 
 ```json
 {
@@ -169,7 +170,7 @@ FAIL  500    112ms  POST     Create a user
 * The environment you use in the UI is not picked up. Name one with `--env`, or requests with variables fail.
 * `--var name=value` sets a variable, also over one in the environment.
 * Redirects are not followed, and count as a success.
-* There is no time limit, so a server that never answers holds up the run. Use `timeout` if that matters.
+* There is no time limit, so a server that never answers, or a subscription that never ends, holds up the run. Use `timeout` if that matters.
 
 ---
 
@@ -187,6 +188,8 @@ A redirect is shown as the server sent it. Press `f` in the response view to fol
 * The method and body are kept for 307 and 308. A 303, and a 301 or 302 after a POST, continue as a GET.
 * If the redirect leads to another host, port or scheme, your headers and credentials are not sent along. Only `Accept`, `Accept-Language`, `User-Agent`, `Accept-Encoding` and what describes the body are.
 * A redirect never carries an AWS signature, because it is only valid for the first URL.
+* A GraphQL query is sent again as it was, also for a 301 or 302. Only a 303 continues as a GET.
+* To follow the redirect of an earlier session, send the request again first.
 
 ### Authentication
 
@@ -202,7 +205,10 @@ Press `a` on a request, or `ctrl-t` in the editor, to set a bearer token, a user
 Pick `GRAPHQL` as the method. The editor then has a field for the query and one for its variables, a JSON object.
 
 * Leave the query empty to see the server's schema.
+* If the query holds several operations, enter the name of the one to send in the operation field.
 * A response with errors is shown in red, even when its status is 200.
+* A subscription runs over WebSocket until the server ends it or you press `x`. You then see the list of its events.
+* The headers of a subscription are also sent in its first message, because many servers look for the credentials there.
 
 ### gRPC
 
@@ -212,6 +218,7 @@ Pick `GRPC` as the method, and write the address as `host:port/package.Service/M
 * Magellan reads the message types from the server, if it offers [reflection](https://grpc.io/docs/guides/reflection/). For other servers, enter the path of a `.proto` file.
 * Imports are looked up in the folder of that file and in every folder above it.
 * A method that takes a stream accepts a list of messages. A streamed response is shown as a list, once it is complete.
+* Compressed responses are unpacked. To compress what you send as well, set a `grpc-encoding` header to `gzip` or `deflate`.
 * For a stream that never ends, set a `grpc-timeout` header, such as `5S`. You then see what arrived in that time.
 * Like any URL, an address without a scheme uses TLS unless it is on localhost. Start it with `http://` for a server without TLS.
 
@@ -219,8 +226,7 @@ Pick `GRPC` as the method, and write the address as `host:port/package.Service/M
 
 ## Known Issues
 
-* Responses are gone when you quit, unless you save them to a file.
-* Only redirects of HTTP requests can be followed, not those of GraphQL.
-* A GraphQL query can hold only one operation. Subscriptions are not supported.
-* gRPC messages cannot be compressed.
-* A response body is cut off after 8 MiB.
+* Only the last response of a request is kept, and only for requests in a collection. If Magellan is killed instead of quit, the responses since the last start are lost.
+* Subscriptions need a server that speaks `graphql-transport-ws` over WebSocket. The older `subscriptions-transport-ws` and server-sent events are not supported.
+* gRPC messages can be compressed with gzip and deflate only.
+* A response body is cut off after 256 MiB, and the response view shows the first 8 MiB of it.

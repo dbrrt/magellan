@@ -15,6 +15,7 @@ pub const Entry = struct {
     headers: []const u8 = "",
     body: []const u8 = "",
     variables: []const u8 = "",
+    operation: []const u8 = "",
     proto: []const u8 = "",
     name: []const u8 = "",
     auth: Auth = .{},
@@ -27,6 +28,10 @@ pub const Entry = struct {
     /// Why the last send failed.
     message: []const u8 = "",
     sent_at: ?std.Io.Timestamp = null,
+    /// The same by the clock on the wall, in milliseconds since 1970.
+    sent_ms: i64 = 0,
+    /// Whether the display text below was made from the response.
+    formatted: bool = false,
     // Display text, in the job's arena.
     response_body: []const u8 = "",
     response_headers: []const u8 = "",
@@ -82,6 +87,7 @@ pub const Entry = struct {
     pub fn discard(self: *Entry) void {
         if (self.job) |job| job.destroy();
         self.job = null;
+        self.formatted = false;
         self.response_body = "";
         self.response_headers = "";
         self.reason = "";
@@ -91,7 +97,7 @@ pub const Entry = struct {
 
     pub fn send(self: *Entry, gpa: Allocator, io: std.Io, context: request.Context) !void {
         self.discard();
-        self.sent_at = .now(io, .awake);
+        self.stamp(io);
         self.job = request.Job.start(gpa, io, self.draft(), context) catch |err| {
             self.fail(err);
             return err;
@@ -107,8 +113,34 @@ pub const Entry = struct {
         self.discard();
         self.job = next;
         self.location = next.location;
-        self.sent_at = .now(io, .awake);
+        self.stamp(io);
         self.status = .sending;
+    }
+
+    fn stamp(self: *Entry, io: std.Io) void {
+        self.sent_at = .now(io, .awake);
+        self.sent_ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    }
+
+    /// Takes over a response from an earlier session.
+    pub fn restore(self: *Entry, gpa: Allocator, io: std.Io, received: request.Response, location: []const u8, sent_ms: i64) !void {
+        const job: *request.Job = try .restore(gpa, io, received, location);
+        errdefer job.destroy();
+        const reason = try display.sanitize(job.arena.allocator(), received.reason);
+        self.discard();
+        self.job = job;
+        self.reason = reason;
+        self.location = job.location;
+        const age_ms = std.Io.Timestamp.now(io, .real).toMilliseconds() -| sent_ms;
+        self.sent_at = std.Io.Timestamp.now(io, .awake).subDuration(.fromMilliseconds(@max(age_ms, 0)));
+        self.sent_ms = sent_ms;
+        self.status = .done;
+    }
+
+    /// How much a subscription that is still running has received.
+    pub fn events(self: *const Entry) usize {
+        if (self.status != .sending) return 0;
+        return (self.job orelse return 0).progress.events.load(.acquire);
     }
 
     pub fn cancel(self: *Entry) void {
@@ -139,12 +171,21 @@ pub const Entry = struct {
 
     fn finish(self: *Entry, job: *request.Job) !void {
         const received = try job.outcome;
+        self.reason = try display.sanitize(job.arena.allocator(), received.reason);
+        self.status = .done;
+        try self.format();
+    }
+
+    /// Makes the display text. Only done for responses from an earlier session
+    /// once they are looked at, because there can be many.
+    pub fn format(self: *Entry) !void {
+        if (self.formatted) return;
+        const received = self.response() orelse return;
         // The task is finished, so its arena is ours to use now.
-        const arena = job.arena.allocator();
+        const arena = self.job.?.arena.allocator();
         self.response_body = try display.body(arena, received);
         self.response_headers = try display.headers(arena, received);
-        self.reason = try display.sanitize(arena, received.reason);
-        self.status = .done;
+        self.formatted = true;
     }
 
     pub fn response(self: *const Entry) ?request.Response {

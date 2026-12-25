@@ -8,8 +8,9 @@ const Client = std.http.Client;
 
 pub const Method = std.http.Method;
 
-/// Bodies are held in memory to be displayed, so they are cut off here.
-pub const max_body = 8 * 1024 * 1024;
+/// Bodies are held in memory, so a server that never stops is cut off here.
+/// Less than this is displayed, see display.zig.
+pub const max_body = 256 * 1024 * 1024;
 
 /// An HTTP request as typed, unvalidated.
 pub const Draft = struct {
@@ -28,6 +29,10 @@ pub const Request = struct {
     standard: Client.Request.Headers,
     extra: []const std.http.Header,
     body: []const u8,
+    /// A 301 or 302 repeats a POST, instead of continuing as a GET.
+    keeps_post: bool = false,
+    /// The response body is cut off after this many bytes.
+    limit: usize = max_body,
 };
 
 pub const Response = struct {
@@ -35,7 +40,7 @@ pub const Response = struct {
     reason: []const u8,
     headers: []const std.http.Header,
     body: []const u8,
-    /// The body was longer than `max_body`.
+    /// The body was longer than the limit of the request.
     truncated: bool,
     elapsed_ms: i64,
     /// The status is a gRPC code instead of an HTTP one.
@@ -180,21 +185,25 @@ fn appendEncoded(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Dr
     }
 }
 
+pub fn isRedirect(response: Response) bool {
+    return switch (response.status) {
+        301, 302, 303, 307, 308 => !response.grpc and response.header("location") != null,
+        else => false,
+    };
+}
+
 /// The request a redirect asks for. Everything returned lives in `arena`,
 /// apart from the request and response passed in.
 pub fn follow(arena: Allocator, request: Request, response: Response) (DraftError || error{NotARedirect})!Request {
-    switch (response.status) {
-        301, 302, 303, 307, 308 => {},
-        else => return error.NotARedirect,
-    }
-    const location = response.header("location") orelse return error.NotARedirect;
+    if (!isRedirect(response)) return error.NotARedirect;
+    const location = response.header("location").?;
     const uri = try resolve(arena, request.uri, location);
 
     // As browsers do: 303 always asks for a GET, and so in practice do 301
     // and 302 after a POST. 307 and 308 repeat the request.
     const to_get = switch (response.status) {
         303 => request.method != .HEAD,
-        301, 302 => request.method == .POST,
+        301, 302 => request.method == .POST and !request.keeps_post,
         else => false,
     };
     // Any header can hold a key, so another server only gets the harmless
@@ -226,6 +235,8 @@ pub fn follow(arena: Allocator, request: Request, response: Response) (DraftErro
         .standard = standard,
         .extra = extra.items,
         .body = if (to_get) "" else try arena.dupe(u8, request.body),
+        .keeps_post = request.keeps_post,
+        .limit = request.limit,
     };
 }
 
@@ -285,6 +296,12 @@ fn isLoopback(url: []const u8) bool {
 /// the connection and must be thread-safe. Redirects are returned, not
 /// followed, so the user sees what the server said. See `follow`.
 pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request) !Response {
+    return sendWith(gpa, arena, io, request, {});
+}
+
+/// Like `send`, but if the server agrees to switch protocols, the connection
+/// and the response so far go to `session.run`, which finishes the response.
+pub fn sendWith(gpa: Allocator, arena: Allocator, io: Io, request: Request, session: anytype) !Response {
     const started: Io.Timestamp = .now(io, .awake);
 
     var client: Client = .{ .allocator = gpa, .io = io, .read_buffer_size = 64 * 1024 };
@@ -337,6 +354,18 @@ pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request) !Respons
     }
 
     const status = response.head.status;
+    if (@TypeOf(session) != void and status == .switching_protocols) {
+        var switched = try session.run(req.connection.?, Response{
+            .status = @intFromEnum(status),
+            .reason = reason,
+            .headers = headers.items,
+            .body = "",
+            .truncated = false,
+            .elapsed_ms = 0,
+        });
+        switched.elapsed_ms = started.untilNow(io, .awake).toMilliseconds();
+        return switched;
+    }
     const has_body = request.method.responseHasBody() and
         status != .no_content and status != .not_modified;
 
@@ -360,15 +389,15 @@ pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request) !Respons
         var decompress: std.http.Decompress = undefined;
         const reader = response.readerDecompressing(&transfer_buffer, &decompress, window_buffer);
         // Read one byte past the limit to tell "exactly full" from "too long".
-        while (out.written().len <= max_body) {
-            const room = max_body + 1 - out.written().len;
+        while (out.written().len <= request.limit) {
+            const room = request.limit + 1 - out.written().len;
             _ = reader.stream(&out.writer, .limited(room)) catch |err| switch (err) {
                 error.EndOfStream => break,
                 error.ReadFailed => return response.bodyErr() orelse error.ReadFailed,
                 error.WriteFailed => return error.OutOfMemory,
             };
         }
-        truncated = out.written().len > max_body;
+        truncated = out.written().len > request.limit;
 
         // The reader treats an early close as the end of the body.
         if (!truncated and expected != null and out.written().len < expected.?)
@@ -379,7 +408,7 @@ pub fn send(gpa: Allocator, arena: Allocator, io: Io, request: Request) !Respons
         .status = @intFromEnum(status),
         .reason = reason,
         .headers = headers.items,
-        .body = out.written()[0..@min(out.written().len, max_body)],
+        .body = out.written()[0..@min(out.written().len, request.limit)],
         .truncated = truncated,
         .elapsed_ms = started.untilNow(io, .awake).toMilliseconds(),
     };
@@ -655,15 +684,19 @@ test "a body over the limit is cut off" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const head = "HTTP/1.1 200 OK\r\n\r\n";
-    const reply = try testing.allocator.alloc(u8, head.len + max_body + 1000);
+    const limit = 100_000;
+    const reply = try testing.allocator.alloc(u8, head.len + limit + 1000);
     defer testing.allocator.free(reply);
     @memset(reply, 'a');
     @memcpy(reply[0..head.len], head);
     var server: TestServer = undefined;
     try server.start(reply);
     defer server.stop();
-    const r = try exchange(&arena, &server, .{ .url = "" });
-    try testing.expectEqual(max_body, r.body.len);
+    var url_buffer: [64]u8 = undefined;
+    var request = try testPrepare(&arena, .{ .url = server.url(&url_buffer) });
+    request.limit = limit;
+    const r = try send(testing.allocator, arena.allocator(), testing.io, request);
+    try testing.expectEqual(limit, r.body.len);
     try testing.expect(r.truncated);
 }
 
